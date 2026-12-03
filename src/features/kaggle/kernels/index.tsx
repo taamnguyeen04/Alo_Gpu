@@ -1,5 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
+import { useNavigate } from '@tanstack/react-router'
 import {
+  Bell,
   ExternalLink,
   Eye,
   FileCode,
@@ -7,11 +9,17 @@ import {
   Play,
   RotateCw,
   Rocket,
+  Square,
   ThumbsUp,
+  Zap,
 } from 'lucide-react'
+import { toast } from 'sonner'
+import * as kaggleApi from '@/lib/kaggle-api'
+import { useKaggleAutoRunnerStore } from '@/stores/kaggle-auto-runner-store'
 import { useKaggleStore } from '@/stores/kaggle-store'
 import type { KaggleKernel, KaggleRunProjectResult } from '@/lib/kaggle-types'
-import { useKaggleAccounts, useKaggleKernels } from '@/hooks/use-kaggle'
+import { useKaggleAccounts, useKaggleKernels, useKaggleKernelStatuses } from '@/hooks/use-kaggle'
+import { sendTestNotification } from '@/hooks/use-kaggle-status-watcher'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
@@ -38,6 +46,7 @@ import { NewRunDialog } from './components/new-run-dialog'
 import { RunProjectDialog } from './components/run-project-dialog'
 
 export function KaggleKernelsPage() {
+  const navigate = useNavigate()
   const { data: accounts } = useKaggleAccounts()
   const currentAccountId = useKaggleStore((s) => s.currentAccountId)
   const setCurrentAccountId = useKaggleStore((s) => s.setCurrentAccountId)
@@ -64,6 +73,149 @@ export function KaggleKernelsPage() {
     refetch,
     isRefetching,
   } = useKaggleKernels(accountId || undefined)
+
+  // Sort newest → oldest by Last Run (never-run kernels sink to the bottom)
+  const sortedKernels = useMemo(
+    () =>
+      [...(kernels ?? [])].sort((a, b) => {
+        const ka = a.last_run_time || ''
+        const kb = b.last_run_time || ''
+        if (!ka && !kb) return 0
+        if (!ka) return 1
+        if (!kb) return -1
+        return kb.localeCompare(ka)
+      }),
+    [kernels]
+  )
+
+  // Only query statuses for kernels run within the last 7 days (or without timestamp)
+  // Kernels older than 7 days have long finished and do not need extra API calls
+  const recentKernelRefs = useMemo(() => {
+    const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000
+    return sortedKernels
+      .filter((k) => {
+        if (!k.last_run_time) return true
+        const parsed = Date.parse(k.last_run_time)
+        if (isNaN(parsed)) return true
+        return parsed >= sevenDaysAgo
+      })
+      .map((k) => k.ref)
+  }, [sortedKernels])
+
+  const { data: statuses, isLoading: isStatusLoading, refetch: refetchStatuses } = useKaggleKernelStatuses(
+    accountId || undefined,
+    recentKernelRefs
+  )
+  const statusMap = useMemo(() => {
+    const map = new Map((statuses ?? []).map((s) => [s.kernel, s]))
+    for (const k of sortedKernels) {
+      if (!map.has(k.ref)) {
+        map.set(k.ref, {
+          kernel: k.ref,
+          status: 'complete',
+          failure_message: '',
+        })
+      }
+    }
+    return map
+  }, [statuses, sortedKernels])
+
+  const cancelTask = useKaggleAutoRunnerStore((s) => s.cancelTask)
+
+  const activeKernels = useMemo(() => {
+    return sortedKernels.filter((k) => {
+      const st = (statusMap.get(k.ref)?.status || '').toLowerCase()
+      return st.includes('running') || st.includes('queued')
+    })
+  }, [sortedKernels, statusMap])
+
+  const handleStopKernel = async (kernelRef: string, kernelTitle?: string) => {
+    // 1. If this kernel is in Auto-Runner, cancel that task
+    const runnerTasks = useKaggleAutoRunnerStore.getState().tasks
+    const slug = kernelRef.includes('/') ? kernelRef.split('/')[1] : kernelRef
+    const matched = runnerTasks.filter(
+      (t) =>
+        t.kernelRef === kernelRef ||
+        (t.command && t.command.includes(slug))
+    )
+    if (matched.length > 0) {
+      for (const m of matched) {
+        cancelTask(m.id)
+      }
+      toast.info(`Đã hủy tác vụ tương ứng trong Auto-Runner`)
+    }
+
+    // 2. Programmatically stop & release GPU on Kaggle directly inside the app
+    if (!accountId) {
+      toast.error('Không tìm thấy tài khoản để dừng kernel')
+      return
+    }
+
+    const toastId = toast.loading(
+      `Đang dừng kernel "${kernelTitle || kernelRef}" và giải phóng GPU...`
+    )
+    try {
+      await kaggleApi.stopKaggleKernel(accountId, kernelRef)
+      toast.success(
+        `Đã dừng kernel "${kernelTitle || kernelRef}" và giải phóng GPU thành công!`,
+        { id: toastId }
+      )
+      void refetch()
+    } catch (err) {
+      toast.error(`Không thể dừng kernel: ${err}`, { id: toastId })
+    }
+  }
+
+  const formatStatus = (s: string) => {
+    const raw = s.replace('KernelWorkerStatus.', '').toLowerCase()
+    if (raw.includes('running')) {
+      return {
+        label: 'Running',
+        variant: 'default' as const,
+        className: 'bg-emerald-600 hover:bg-emerald-600 text-white gap-1.5',
+        type: 'running' as const,
+      }
+    }
+    if (raw.includes('queued')) {
+      return {
+        label: 'Queued',
+        variant: 'secondary' as const,
+        className: 'gap-1.5 text-muted-foreground',
+        type: 'queued' as const,
+      }
+    }
+    if (raw.includes('complete') || raw.includes('finished')) {
+      return {
+        label: 'Complete',
+        variant: 'secondary' as const,
+        className: 'bg-secondary text-secondary-foreground font-medium',
+        type: 'complete' as const,
+      }
+    }
+    if (raw.includes('cancel')) {
+      return {
+        label: 'Cancelled',
+        variant: 'outline' as const,
+        className:
+          'text-amber-600 border-amber-500/30 bg-amber-50/50 dark:bg-amber-950/20 font-medium',
+        type: 'cancelled' as const,
+      }
+    }
+    if (raw.includes('error') || raw.includes('fail')) {
+      return {
+        label: 'Error',
+        variant: 'destructive' as const,
+        className: 'font-medium',
+        type: 'error' as const,
+      }
+    }
+    return {
+      label: s.replace('KernelWorkerStatus.', '') || '—',
+      variant: 'outline' as const,
+      className: '',
+      type: 'other' as const,
+    }
+  }
 
   const [selectedKernel, setSelectedKernel] = useState<KaggleKernel | null>(
     null
@@ -105,14 +257,49 @@ export function KaggleKernelsPage() {
           </Select>
         </div>
         <div className='flex items-center gap-2'>
+          {activeKernels.length > 0 && (
+            <Button
+              variant='outline'
+              size='sm'
+              className='gap-1.5 border-destructive/60 text-destructive hover:bg-destructive/10 text-xs'
+              onClick={() => {
+                if (
+                  confirm(
+                    `Bạn có muốn dừng tất cả ${activeKernels.length} phiên đang chạy/đợi trên tài khoản này?`
+                  )
+                ) {
+                  for (const ak of activeKernels) {
+                    void handleStopKernel(ak.ref, ak.title)
+                  }
+                }
+              }}
+              title='Dừng các phiên đang chạy hoặc đợi GPU trên tài khoản này'
+            >
+              <Square className='h-3.5 w-3.5 fill-current' />
+              <span>Dừng các phiên ({activeKernels.length})</span>
+            </Button>
+          )}
           <Button
             variant='outline'
             size='sm'
-            onClick={() => void refetch()}
-            disabled={isRefetching}
+            onClick={() => void sendTestNotification()}
+            title='Bật hoặc kiểm tra thông báo Windows khi kernel hoàn thành / gặp lỗi'
+            className='text-xs'
+          >
+            <Bell className='mr-1.5 h-3.5 w-3.5 text-primary' />
+            Thử thông báo Windows
+          </Button>
+          <Button
+            variant='outline'
+            size='sm'
+            onClick={() => {
+              void refetch()
+              void refetchStatuses()
+            }}
+            disabled={isRefetching || isStatusLoading}
           >
             <RotateCw
-              className={`mr-2 h-4 w-4 ${isRefetching ? 'animate-spin' : ''}`}
+              className={`mr-2 h-4 w-4 ${isRefetching || isStatusLoading ? 'animate-spin' : ''}`}
             />
             Refresh
           </Button>
@@ -132,6 +319,15 @@ export function KaggleKernelsPage() {
           >
             <Rocket className='mr-2 h-4 w-4' />
             Run Project
+          </Button>
+          <Button
+            size='sm'
+            className='bg-emerald-600 hover:bg-emerald-700 text-white gap-1.5'
+            onClick={() => navigate({ to: '/kaggle/auto-runner' as any })}
+            title='Mở hàng đợi tự động chạy đa tài khoản Kaggle'
+          >
+            <Zap className='h-3.5 w-3.5 fill-current' />
+            Auto Runner 🚀
           </Button>
         </div>
       </Header>
@@ -178,12 +374,13 @@ export function KaggleKernelsPage() {
                   <TableRow>
                     <TableHead>Title</TableHead>
                     <TableHead>Last Run</TableHead>
+                    <TableHead>Status</TableHead>
                     <TableHead>Votes</TableHead>
                     <TableHead className='text-right'>Actions</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {kernels.map((k) => (
+                  {sortedKernels.map((k) => (
                     <TableRow key={k.ref}>
                       <TableCell>
                         <div className='flex items-center gap-2'>
@@ -212,6 +409,44 @@ export function KaggleKernelsPage() {
                         {k.last_run_time || '—'}
                       </TableCell>
                       <TableCell>
+                        {(() => {
+                          const st = statusMap.get(k.ref)
+                          if (!st || !st.status || st.status === 'unknown') {
+                            if (isStatusLoading || !statuses) {
+                              return (
+                                <span className='inline-flex items-center gap-1.5 text-xs text-muted-foreground'>
+                                  <Loader2 className='h-3 w-3 animate-spin text-muted-foreground' />
+                                  <span className='text-[11px]'>Checking...</span>
+                                </span>
+                              )
+                            }
+                            return (
+                              <span className='text-sm text-muted-foreground'>
+                                —
+                              </span>
+                            )
+                          }
+                          const info = formatStatus(st.status)
+                          return (
+                            <Badge
+                              variant={info.variant}
+                              className={info.className}
+                            >
+                              {info.type === 'running' && (
+                                <span className='relative flex h-2 w-2'>
+                                  <span className='absolute inline-flex h-full w-full animate-ping rounded-full bg-white opacity-75'></span>
+                                  <span className='relative inline-flex h-2 w-2 rounded-full bg-white'></span>
+                                </span>
+                              )}
+                              {info.type === 'queued' && (
+                                <Loader2 className='h-3 w-3 animate-spin' />
+                              )}
+                              {info.label}
+                            </Badge>
+                          )
+                        })()}
+                      </TableCell>
+                      <TableCell>
                         {k.total_votes > 0 ? (
                           <span className='flex items-center gap-1 text-sm'>
                             <ThumbsUp className='h-3.5 w-3.5 text-muted-foreground' />
@@ -225,14 +460,36 @@ export function KaggleKernelsPage() {
                       </TableCell>
                       <TableCell className='text-right'>
                         <div className='flex items-center justify-end gap-1'>
+                          {(() => {
+                            const st = statusMap.get(k.ref)
+                            const rawStatus = (st?.status || '').toLowerCase()
+                            const isActive =
+                              rawStatus.includes('running') ||
+                              rawStatus.includes('queued')
+                            if (!isActive) return null
+
+                            return (
+                              <Button
+                                variant='outline'
+                                size='sm'
+                                className='h-8 text-destructive border-destructive/40 hover:bg-destructive/10 gap-1 text-xs'
+                                title='Dừng / Hủy phiên chạy này'
+                                onClick={() => handleStopKernel(k.ref, k.title)}
+                              >
+                                <Square className='h-3.5 w-3.5 fill-current' />
+                                <span>Dừng</span>
+                              </Button>
+                            )
+                          })()}
                           <Button
-                            variant='ghost'
-                            size='icon'
-                            className='h-8 w-8'
+                            variant='outline'
+                            size='sm'
+                            className='h-8'
                             title='Log & output'
                             onClick={() => setSelectedKernel(k)}
                           >
-                            <Eye className='h-4 w-4' />
+                            <Eye className='mr-1.5 h-4 w-4' />
+                            Log
                           </Button>
                         </div>
                       </TableCell>

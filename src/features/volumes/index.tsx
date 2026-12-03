@@ -1,5 +1,14 @@
 import { useState } from 'react'
-import { HardDrive, Upload, FolderOpen, Plus, RefreshCw } from 'lucide-react'
+import {
+  HardDrive,
+  Upload,
+  FolderOpen,
+  Plus,
+  RefreshCw,
+  Copy,
+  Check,
+  Zap,
+} from 'lucide-react'
 import { toast } from 'sonner'
 import {
   useCurrentProfile,
@@ -12,6 +21,7 @@ import { Card, CardContent } from '@/components/ui/card'
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogHeader,
   DialogTitle,
   DialogTrigger,
@@ -35,7 +45,11 @@ export function VolumesPage() {
 
   const [selectedVolume, setSelectedVolume] = useState<string | null>(null)
   const [newVolumeName, setNewVolumeName] = useState('')
+  const [newVolumeVersion, setNewVolumeVersion] = useState<number>(2)
   const [isCreateOpen, setIsCreateOpen] = useState(false)
+  const [copiedSnippet, setCopiedSnippet] = useState(false)
+
+  const selectedVolumeObj = volumes?.find((v) => v.name === selectedVolume)
 
   const handleCreateVolume = async () => {
     if (!newVolumeName.trim()) {
@@ -44,14 +58,33 @@ export function VolumesPage() {
     }
 
     try {
-      await createVolume.mutateAsync(newVolumeName.trim())
-      toast.success(`Volume "${newVolumeName}" created successfully`)
+      await createVolume.mutateAsync({
+        name: newVolumeName.trim(),
+        version: newVolumeVersion,
+      })
+      toast.success(
+        `Volume "${newVolumeName.trim()}" (v${newVolumeVersion}) created successfully`
+      )
       setNewVolumeName('')
+      setNewVolumeVersion(2)
       setIsCreateOpen(false)
       refetch()
     } catch (error) {
       toast.error(`Failed to create volume: ${error}`)
     }
+  }
+
+  const handleCopySnippet = () => {
+    if (!selectedVolume) return
+    const isV2 = selectedVolumeObj?.version === 2
+    const snippet = isV2
+      ? `modal.Volume.from_name("${selectedVolume}", version=2)`
+      : `modal.Volume.from_name("${selectedVolume}")`
+
+    navigator.clipboard.writeText(snippet)
+    setCopiedSnippet(true)
+    toast.success('Copied Python snippet to clipboard')
+    setTimeout(() => setCopiedSnippet(false), 2000)
   }
 
   return (
@@ -81,7 +114,7 @@ export function VolumesPage() {
           <div>
             <h1 className='text-2xl font-bold tracking-tight'>Volumes</h1>
             <p className='text-muted-foreground'>
-              Manage your Modal volumes and files
+              Manage your Modal volumes (v1 & v2) and persistent storage
             </p>
           </div>
           <Dialog open={isCreateOpen} onOpenChange={setIsCreateOpen}>
@@ -91,11 +124,15 @@ export function VolumesPage() {
                 Create Volume
               </Button>
             </DialogTrigger>
-            <DialogContent>
+            <DialogContent className='sm:max-w-[460px]'>
               <DialogHeader>
                 <DialogTitle>Create New Volume</DialogTitle>
+                <DialogDescription>
+                  Create persistent storage on Modal. Choose between Volumes v2
+                  or legacy v1.
+                </DialogDescription>
               </DialogHeader>
-              <div className='space-y-4 pt-4'>
+              <div className='space-y-4 pt-2'>
                 <div>
                   <label className='text-sm font-medium'>Volume Name</label>
                   <Input
@@ -105,7 +142,62 @@ export function VolumesPage() {
                     className='mt-1'
                   />
                 </div>
-                <div className='flex justify-end gap-2'>
+
+                <div>
+                  <label className='text-sm font-medium'>Volume Version</label>
+                  <div className='mt-2 grid grid-cols-2 gap-2.5'>
+                    <div
+                      onClick={() => setNewVolumeVersion(2)}
+                      className={`cursor-pointer rounded-lg border p-3 transition-all ${
+                        newVolumeVersion === 2
+                          ? 'border-primary bg-primary/5 ring-1 ring-primary'
+                          : 'border-border hover:bg-muted/50'
+                      }`}
+                    >
+                      <div className='mb-1 flex items-center justify-between'>
+                        <span className='flex items-center gap-1 text-sm font-semibold'>
+                          <Zap className='h-3.5 w-3.5 text-amber-500' />
+                          Volume v2
+                        </span>
+                        <Badge
+                          variant='default'
+                          className='border-emerald-500/20 bg-emerald-500/10 px-1.5 py-0 text-[10px] text-emerald-600 hover:bg-emerald-500/20 dark:text-emerald-400'
+                        >
+                          Recommended
+                        </Badge>
+                      </div>
+                      <p className='text-xs text-muted-foreground'>
+                        No file count limit, high-concurrency writes, fast
+                        commit & sync.
+                      </p>
+                    </div>
+
+                    <div
+                      onClick={() => setNewVolumeVersion(1)}
+                      className={`cursor-pointer rounded-lg border p-3 transition-all ${
+                        newVolumeVersion === 1
+                          ? 'border-primary bg-primary/5 ring-1 ring-primary'
+                          : 'border-border hover:bg-muted/50'
+                      }`}
+                    >
+                      <div className='mb-1 flex items-center justify-between'>
+                        <span className='text-sm font-semibold'>Volume v1</span>
+                        <Badge
+                          variant='outline'
+                          className='px-1.5 py-0 text-[10px] text-muted-foreground'
+                        >
+                          Legacy
+                        </Badge>
+                      </div>
+                      <p className='text-xs text-muted-foreground'>
+                        Classic volume architecture. Recommended for &lt;50k
+                        files.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                <div className='flex justify-end gap-2 pt-2'>
                   <Button
                     variant='outline'
                     onClick={() => setIsCreateOpen(false)}
@@ -116,7 +208,7 @@ export function VolumesPage() {
                     onClick={handleCreateVolume}
                     disabled={createVolume.isPending}
                   >
-                    {createVolume.isPending ? 'Creating...' : 'Create'}
+                    {createVolume.isPending ? 'Creating...' : 'Create Volume'}
                   </Button>
                 </div>
               </div>
@@ -153,9 +245,28 @@ export function VolumesPage() {
                   onClick={() => setSelectedVolume(volume.name)}
                 >
                   <CardContent className='p-6'>
-                    <div className='mb-2 flex items-center gap-2'>
-                      <HardDrive className='h-5 w-5' />
-                      <span className='font-medium'>{volume.name}</span>
+                    <div className='mb-2 flex items-center justify-between gap-2'>
+                      <div className='flex min-w-0 items-center gap-2'>
+                        <HardDrive className='h-5 w-5 shrink-0' />
+                        <span className='truncate font-medium'>
+                          {volume.name}
+                        </span>
+                      </div>
+                      {volume.version === 2 ? (
+                        <Badge
+                          variant='default'
+                          className='shrink-0 border-emerald-500/20 bg-emerald-500/10 px-1.5 py-0 text-[10px] text-emerald-600 hover:bg-emerald-500/20 dark:text-emerald-400'
+                        >
+                          v2
+                        </Badge>
+                      ) : volume.version === 1 ? (
+                        <Badge
+                          variant='outline'
+                          className='shrink-0 px-1.5 py-0 text-[10px] text-muted-foreground'
+                        >
+                          v1
+                        </Badge>
+                      ) : null}
                     </div>
                     <p className='text-xs text-muted-foreground'>
                       {volume.created_at || 'Created recently'}
@@ -184,28 +295,69 @@ export function VolumesPage() {
           </Card>
         )}
 
-        {/* Selected Volume Tabs */}
+        {/* Selected Volume Tabs & Details */}
         {selectedVolume && (
-          <Tabs defaultValue='browser' className='mt-6'>
-            <TabsList>
-              <TabsTrigger value='browser'>
-                <FolderOpen className='mr-2 h-4 w-4' />
-                Browser
-              </TabsTrigger>
-              <TabsTrigger value='upload'>
-                <Upload className='mr-2 h-4 w-4' />
-                Upload
-              </TabsTrigger>
-            </TabsList>
+          <div className='mt-6 space-y-4'>
+            <div className='flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-card p-3 shadow-xs'>
+              <div className='flex items-center gap-2.5'>
+                <HardDrive className='h-5 w-5 text-muted-foreground' />
+                <span className='font-semibold'>{selectedVolume}</span>
+                {selectedVolumeObj?.version === 2 ? (
+                  <Badge
+                    variant='default'
+                    className='border-emerald-500/20 bg-emerald-500/10 text-xs text-emerald-600 dark:text-emerald-400'
+                  >
+                    Volume v2 (High Performance)
+                  </Badge>
+                ) : (
+                  <Badge
+                    variant='outline'
+                    className='text-xs text-muted-foreground'
+                  >
+                    Volume v1 (Legacy)
+                  </Badge>
+                )}
+              </div>
 
-            <TabsContent value='browser' className='mt-4'>
-              <VolumeBrowser key={selectedVolume} volumeName={selectedVolume} />
-            </TabsContent>
+              <Button
+                variant='outline'
+                size='sm'
+                onClick={handleCopySnippet}
+                className='h-8 text-xs'
+              >
+                {copiedSnippet ? (
+                  <Check className='mr-1.5 h-3.5 w-3.5 text-emerald-500' />
+                ) : (
+                  <Copy className='mr-1.5 h-3.5 w-3.5' />
+                )}
+                {copiedSnippet ? 'Copied' : 'Copy Python Snippet'}
+              </Button>
+            </div>
 
-            <TabsContent value='upload' className='mt-4'>
-              <VolumeUploader volumeName={selectedVolume} />
-            </TabsContent>
-          </Tabs>
+            <Tabs defaultValue='browser'>
+              <TabsList>
+                <TabsTrigger value='browser'>
+                  <FolderOpen className='mr-2 h-4 w-4' />
+                  Browser
+                </TabsTrigger>
+                <TabsTrigger value='upload'>
+                  <Upload className='mr-2 h-4 w-4' />
+                  Upload
+                </TabsTrigger>
+              </TabsList>
+
+              <TabsContent value='browser' className='mt-4'>
+                <VolumeBrowser
+                  key={selectedVolume}
+                  volumeName={selectedVolume}
+                />
+              </TabsContent>
+
+              <TabsContent value='upload' className='mt-4'>
+                <VolumeUploader volumeName={selectedVolume} />
+              </TabsContent>
+            </Tabs>
+          </div>
         )}
       </Main>
     </>

@@ -15,6 +15,7 @@ export interface App {
 export interface Volume {
   name: string
   created_at: string
+  version?: number
 }
 
 export interface FileItem {

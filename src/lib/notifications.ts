@@ -14,6 +14,25 @@ export interface NotificationOptions {
 class NotificationService {
   private permissionGranted = false
 
+  async isAllowed(): Promise<boolean> {
+    try {
+      this.permissionGranted = await isPermissionGranted()
+      return this.permissionGranted
+    } catch {
+      return false
+    }
+  }
+
+  async requestPermission(): Promise<boolean> {
+    try {
+      const permission = await requestPermission()
+      this.permissionGranted = permission === 'granted'
+      return this.permissionGranted
+    } catch {
+      return false
+    }
+  }
+
   async init() {
     try {
       this.permissionGranted = await isPermissionGranted()
@@ -32,11 +51,7 @@ class NotificationService {
 
   async notify(options: NotificationOptions) {
     if (!this.permissionGranted) {
-      if (import.meta.env.DEV) {
-        // eslint-disable-next-line no-console
-        console.warn('Notifications not permitted')
-      }
-      return
+      await this.init()
     }
 
     try {
@@ -50,6 +65,40 @@ class NotificationService {
         console.error('Failed to send notification:', error)
       }
     }
+  }
+
+  // Kaggle notification types
+  async notifyKaggleKernelComplete(kernelName: string, title?: string) {
+    const label = title || kernelName
+    await this.notify({
+      title: '✅ Kaggle Kernel Hoàn Thành',
+      body: `Kernel "${label}" đã chạy xong thành công! File output đã sẵn sàng.`,
+      icon: 'success',
+    })
+  }
+
+  async notifyKaggleKernelError(
+    kernelName: string,
+    error?: string,
+    title?: string
+  ) {
+    const label = title || kernelName
+    await this.notify({
+      title: '❌ Kaggle Kernel Thất Bại',
+      body: error
+        ? `Kernel "${label}" gặp lỗi: ${error}`
+        : `Kernel "${label}" đã dừng do gặp lỗi khi chạy.`,
+      icon: 'error',
+    })
+  }
+
+  async notifyKaggleKernelCancelled(kernelName: string, title?: string) {
+    const label = title || kernelName
+    await this.notify({
+      title: '⚠️ Kaggle Kernel Bị Hủy',
+      body: `Kernel "${label}" đã bị hủy (Cancelled).`,
+      icon: 'warning',
+    })
   }
 
   // Specific notification types

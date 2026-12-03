@@ -32,3 +32,8 @@ dist-ssr
 # Vitest artifacts (browser screenshots/attachments)
 **/__screenshots__/
 .vitest-attachments/
+
+# krun (Kaggle CLI tool) local artifacts, if commands are ever run from here
+_krun_kernel/
+_krun_preview/
+*krun_state.json

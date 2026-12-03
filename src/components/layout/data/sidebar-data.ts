@@ -8,6 +8,7 @@ import {
   Trophy,
   Database,
   FileCode,
+  Zap,
 } from 'lucide-react'
 import { KaggleLogo } from '@/components/logos/kaggle-logo'
 import { ModalLogo } from '@/components/logos/modal-logo'
@@ -54,6 +55,11 @@ export const sidebarData: SidebarData = {
           title: 'Accounts',
           url: '/kaggle/accounts',
           icon: Trophy,
+        },
+        {
+          title: 'Auto Runner',
+          url: '/kaggle/auto-runner',
+          icon: Zap,
         },
         {
           title: 'Kernels',

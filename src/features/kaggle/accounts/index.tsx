@@ -12,10 +12,11 @@ import {
 import { toast } from 'sonner'
 import { useKaggleStore } from '@/stores/kaggle-store'
 import * as kaggleApi from '@/lib/kaggle-api'
-import type { KaggleAccount } from '@/lib/kaggle-types'
+import type { KaggleAccount, KaggleAccountRunningInfo } from '@/lib/kaggle-types'
 import {
   kaggleKeys,
   useKaggleAccounts,
+  useKaggleAccountsRunningInfo,
   useKaggleActiveGlobal,
   useKaggleCliAvailable,
 } from '@/hooks/use-kaggle'
@@ -94,6 +95,40 @@ export function KaggleAccountsDashboard() {
     [accounts]
   )
 
+  const managedIds = useMemo(
+    () => managedAccounts.map((a) => a.id),
+    [managedAccounts]
+  )
+
+  const {
+    data: runningInfoList,
+    refetch: refetchRunningInfo,
+  } = useKaggleAccountsRunningInfo(managedIds, {
+    enabled: managedIds.length > 0,
+  })
+
+  const runningInfoMap = useMemo(() => {
+    const map = new Map<string, KaggleAccountRunningInfo>()
+    for (const info of runningInfoList || []) {
+      map.set(info.account_id, info)
+    }
+    return map
+  }, [runningInfoList])
+
+  const totalRunningKernels = useMemo(() => {
+    return (runningInfoList || []).reduce(
+      (acc, curr) => acc + curr.running_count,
+      0
+    )
+  }, [runningInfoList])
+
+  const totalQueuedKernels = useMemo(() => {
+    return (runningInfoList || []).reduce(
+      (acc, curr) => acc + curr.queued_count,
+      0
+    )
+  }, [runningInfoList])
+
   // Totals across accounts based on cached quota snapshots
   const totals = useMemo(() => {
     let remaining = 0
@@ -138,6 +173,7 @@ export function KaggleAccountsDashboard() {
     } finally {
       setIsUpdatingAll(false)
       setCacheVersion((v) => v + 1)
+      void refetchRunningInfo()
     }
   }
 
@@ -148,6 +184,12 @@ export function KaggleAccountsDashboard() {
       return r === null ? Number.POSITIVE_INFINITY : r
     }
     return [...accounts].sort((x, y) => {
+      if (sortOption === 'running-desc') {
+        const rX = runningInfoMap.get(x.id)?.running_count ?? 0
+        const rY = runningInfoMap.get(y.id)?.running_count ?? 0
+        if (rX !== rY) return rY - rX
+        return (x.label || x.id).localeCompare(y.label || y.id)
+      }
       if (sortOption === 'name-asc') {
         // managed accounts first, then global
         if (x.source !== y.source) return x.source === 'managed' ? -1 : 1
@@ -163,7 +205,7 @@ export function KaggleAccountsDashboard() {
     })
     // cacheVersion is intentional: re-sort after quota cache refresh
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [accounts, sortOption, cacheVersion])
+  }, [accounts, sortOption, cacheVersion, runningInfoMap])
 
   const showActiveBanner =
     !!activeGlobal &&
@@ -193,7 +235,10 @@ export function KaggleAccountsDashboard() {
           <Button
             variant='outline'
             size='sm'
-            onClick={() => void refetch()}
+            onClick={() => {
+              void refetch()
+              void refetchRunningInfo()
+            }}
             disabled={isRefetching}
           >
             <RefreshCw
@@ -219,24 +264,60 @@ export function KaggleAccountsDashboard() {
             </p>
           </div>
 
-          {totals.hasAny && (
-            <div className='flex min-w-[200px] flex-col rounded-lg border border-primary/20 bg-primary/10 px-4 py-3'>
-              <span className='mb-1 text-xs font-medium tracking-wider text-muted-foreground uppercase'>
-                GPU Hours Left
-              </span>
-              <div className='flex items-baseline gap-2'>
-                <span className='text-2xl font-bold text-primary'>
-                  {totals.remaining.toFixed(1)}h
+          <div className='flex flex-wrap items-center gap-3'>
+            {managedAccounts.length > 0 && (
+              <div className='flex min-w-[170px] flex-col rounded-lg border border-emerald-500/20 bg-emerald-500/10 px-4 py-3'>
+                <span className='mb-1 flex items-center gap-1.5 text-xs font-medium tracking-wider text-muted-foreground uppercase'>
+                  {totalRunningKernels > 0 && (
+                    <span className='relative flex h-2 w-2'>
+                      <span className='absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-500 opacity-75'></span>
+                      <span className='relative inline-flex h-2 w-2 rounded-full bg-emerald-500'></span>
+                    </span>
+                  )}
+                  Running Kernels
                 </span>
-                <span className='text-sm text-muted-foreground'>
-                  / {totals.total.toFixed(0)}h
+                <div className='flex items-baseline gap-2'>
+                  <span
+                    className={`text-2xl font-bold ${
+                      totalRunningKernels > 0
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-foreground'
+                    }`}
+                  >
+                    {totalRunningKernels}
+                  </span>
+                  {totalQueuedKernels > 0 && (
+                    <span className='text-xs font-medium text-amber-600 dark:text-amber-400'>
+                      (+{totalQueuedKernels} queued)
+                    </span>
+                  )}
+                  <span className='text-sm text-muted-foreground'>active</span>
+                </div>
+                <span className='mt-1 text-[10px] text-muted-foreground'>
+                  Across {managedAccounts.length} managed accounts
                 </span>
               </div>
-              <span className='mt-1 text-[10px] text-muted-foreground'>
-                Across managed accounts (30h/week each)
-              </span>
-            </div>
-          )}
+            )}
+
+            {totals.hasAny && (
+              <div className='flex min-w-[200px] flex-col rounded-lg border border-primary/20 bg-primary/10 px-4 py-3'>
+                <span className='mb-1 text-xs font-medium tracking-wider text-muted-foreground uppercase'>
+                  GPU Hours Left
+                </span>
+                <div className='flex items-baseline gap-2'>
+                  <span className='text-2xl font-bold text-primary'>
+                    {totals.remaining.toFixed(1)}h
+                  </span>
+                  <span className='text-sm text-muted-foreground'>
+                    / {totals.total.toFixed(0)}h
+                  </span>
+                </div>
+                <span className='mt-1 text-[10px] text-muted-foreground'>
+                  Across managed accounts (30h/week each)
+                </span>
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Global CLI account banner */}
@@ -299,6 +380,9 @@ export function KaggleAccountsDashboard() {
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value='name-asc'>Name (A-Z)</SelectItem>
+                    <SelectItem value='running-desc'>
+                      Running Kernels (Most Active)
+                    </SelectItem>
                     <SelectItem value='gpu-desc'>
                       GPU Remaining (High to Low)
                     </SelectItem>
@@ -317,6 +401,7 @@ export function KaggleAccountsDashboard() {
                   isCurrent={currentAccountId === account.id}
                   cacheVersion={cacheVersion}
                   onEdit={setEditingAccount}
+                  runningInfo={runningInfoMap.get(account.id)}
                 />
               ))}
             </div>

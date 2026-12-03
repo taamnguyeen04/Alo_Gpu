@@ -146,7 +146,12 @@ export function useVolumeCreate() {
   const queryClient = useQueryClient()
 
   return useMutation({
-    mutationFn: (name: string) => modalApi.volumeCreate(name),
+    mutationFn: (args: string | { name: string; version?: number }) => {
+      if (typeof args === 'string') {
+        return modalApi.volumeCreate(args, 2)
+      }
+      return modalApi.volumeCreate(args.name, args.version ?? 2)
+    },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['volumes'] })
     },

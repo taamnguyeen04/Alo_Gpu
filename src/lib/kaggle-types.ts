@@ -25,6 +25,13 @@ export interface KaggleQuota {
   refresh_at: string
 }
 
+export interface KaggleAccountRunningInfo {
+  account_id: string
+  running_count: number
+  queued_count: number
+  kernels: string[]
+}
+
 // --- Kernels (M2) ---
 
 export interface KaggleKernel {
@@ -45,6 +52,14 @@ export interface KaggleKernelOutputFile {
   name: string
   size: string
   creation_date: string
+}
+
+export interface KaggleKernelVersion {
+  version_number: number
+  title: string
+  status: string
+  created_at: string
+  is_current: boolean
 }
 
 export interface KaggleKernelPushConfig {
@@ -114,4 +129,48 @@ export interface KaggleRunProjectResult {
   source_bytes: number
   runner_bytes: number
   message: string // CLI push output (contains the Kaggle URL)
+}
+
+export interface KaggleAccountCommandResult {
+  stdout: string
+  stderr: string
+  exit_code: number
+  success: boolean
+  kernel_ref?: string
+}
+
+export type AutoRunnerTaskStatus =
+  | 'pending'
+  | 'launching'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+
+export interface AutoRunnerTask {
+  id: string
+  command: string
+  status: AutoRunnerTaskStatus
+  liveStatus?: string // 'queued' | 'running' | 'starting' | 'preparing'
+  accountId?: string
+  kernelRef?: string
+  kernelTitle?: string
+  logPath?: string
+  logLines?: number
+  logBytes?: number
+  error?: string
+  output?: string
+  createdAt: string
+  startedAt?: string
+  runningStartedAt?: string
+  completedAt?: string
+}
+
+export interface AutoRunnerConfig {
+  codeDir: string
+  logsDir: string
+  selectedAccounts: string[]
+  maxSessionsPerAccount: number // default 2 (Kaggle limit is 2 concurrent sessions)
+  pollIntervalMs: number // default 300000 ms (5 minutes)
+  dispatchDelaySeconds?: number // default 8s (delay between commands)
 }

@@ -39,6 +39,7 @@ pub fn run() {
             commands::secret::delete_secret,
             // System commands
             commands::system::get_system_info,
+            commands::system::open_path_in_system,
             // Billing commands
             commands::billing::get_billing_summary,
             commands::billing::get_billing_rates,
@@ -49,6 +50,7 @@ pub fn run() {
             // Kaggle commands
             commands::kaggle::kaggle_cli_available,
             commands::kaggle::kaggle_list_accounts,
+            commands::kaggle::kaggle_accounts_running_info,
             commands::kaggle::kaggle_get_active_global,
             commands::kaggle::kaggle_add_account,
             commands::kaggle::kaggle_add_token_account,
@@ -59,14 +61,19 @@ pub fn run() {
             // Kaggle kernels
             commands::kaggle::kaggle_kernels,
             commands::kaggle::kaggle_kernel_status,
+            commands::kaggle::kaggle_kernels_statuses,
+            commands::kaggle::kaggle_kernel_versions,
             commands::kaggle::kaggle_kernel_logs,
+            commands::kaggle::kaggle_download_full_log,
             commands::kaggle::kaggle_kernel_output_files,
             commands::kaggle::kaggle_kernel_push,
             commands::kaggle::kaggle_kernel_output_download,
+            commands::kaggle::kaggle_stop_kernel,
             commands::kaggle::kaggle_list_folder_files,
             // Kaggle alo-run (modal-run style)
             commands::kaggle::kaggle_scan_project,
             commands::kaggle::kaggle_run_project,
+            commands::kaggle::kaggle_run_account_command,
             // Kaggle datasets
             commands::kaggle::kaggle_datasets,
             commands::kaggle::kaggle_dataset_files,

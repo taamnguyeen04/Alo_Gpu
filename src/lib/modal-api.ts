@@ -50,8 +50,11 @@ export async function volumeLs(
   return invoke('volume_ls', { volumeName, path })
 }
 
-export async function volumeCreate(name: string): Promise<void> {
-  return invoke('volume_create', { name })
+export async function volumeCreate(
+  name: string,
+  version?: number
+): Promise<void> {
+  return invoke('volume_create', { name, version })
 }
 
 export async function volumeDelete(name: string): Promise<void> {

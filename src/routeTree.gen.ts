@@ -28,6 +28,7 @@ import { Route as AuthenticatedSettingsNotificationsRouteImport } from './routes
 import { Route as AuthenticatedTensorboardIndexRouteImport } from './routes/_authenticated/tensorboard/index'
 import { Route as AuthenticatedVolumesIndexRouteImport } from './routes/_authenticated/volumes/index'
 import { Route as AuthenticatedKaggleAccountsIndexRouteImport } from './routes/_authenticated/kaggle/accounts/index'
+import { Route as AuthenticatedKaggleAutoRunnerIndexRouteImport } from './routes/_authenticated/kaggle/auto-runner/index'
 import { Route as AuthenticatedKaggleDatasetsIndexRouteImport } from './routes/_authenticated/kaggle/datasets/index'
 import { Route as AuthenticatedKaggleKernelsIndexRouteImport } from './routes/_authenticated/kaggle/kernels/index'
 
@@ -136,6 +137,12 @@ const AuthenticatedKaggleAccountsIndexRoute =
     path: '/kaggle/accounts/',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
+const AuthenticatedKaggleAutoRunnerIndexRoute =
+  AuthenticatedKaggleAutoRunnerIndexRouteImport.update({
+    id: '/kaggle/auto-runner/',
+    path: '/kaggle/auto-runner/',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
 const AuthenticatedKaggleDatasetsIndexRoute =
   AuthenticatedKaggleDatasetsIndexRouteImport.update({
     id: '/kaggle/datasets/',
@@ -168,6 +175,7 @@ export interface FileRoutesByFullPath {
   '/tensorboard/': typeof AuthenticatedTensorboardIndexRoute
   '/volumes/': typeof AuthenticatedVolumesIndexRoute
   '/kaggle/accounts/': typeof AuthenticatedKaggleAccountsIndexRoute
+  '/kaggle/auto-runner/': typeof AuthenticatedKaggleAutoRunnerIndexRoute
   '/kaggle/datasets/': typeof AuthenticatedKaggleDatasetsIndexRoute
   '/kaggle/kernels/': typeof AuthenticatedKaggleKernelsIndexRoute
 }
@@ -189,6 +197,7 @@ export interface FileRoutesByTo {
   '/tensorboard': typeof AuthenticatedTensorboardIndexRoute
   '/volumes': typeof AuthenticatedVolumesIndexRoute
   '/kaggle/accounts': typeof AuthenticatedKaggleAccountsIndexRoute
+  '/kaggle/auto-runner': typeof AuthenticatedKaggleAutoRunnerIndexRoute
   '/kaggle/datasets': typeof AuthenticatedKaggleDatasetsIndexRoute
   '/kaggle/kernels': typeof AuthenticatedKaggleKernelsIndexRoute
 }
@@ -213,6 +222,7 @@ export interface FileRoutesById {
   '/_authenticated/tensorboard/': typeof AuthenticatedTensorboardIndexRoute
   '/_authenticated/volumes/': typeof AuthenticatedVolumesIndexRoute
   '/_authenticated/kaggle/accounts/': typeof AuthenticatedKaggleAccountsIndexRoute
+  '/_authenticated/kaggle/auto-runner/': typeof AuthenticatedKaggleAutoRunnerIndexRoute
   '/_authenticated/kaggle/datasets/': typeof AuthenticatedKaggleDatasetsIndexRoute
   '/_authenticated/kaggle/kernels/': typeof AuthenticatedKaggleKernelsIndexRoute
 }
@@ -237,6 +247,7 @@ export interface FileRouteTypes {
     | '/tensorboard/'
     | '/volumes/'
     | '/kaggle/accounts/'
+    | '/kaggle/auto-runner/'
     | '/kaggle/datasets/'
     | '/kaggle/kernels/'
   fileRoutesByTo: FileRoutesByTo
@@ -258,6 +269,7 @@ export interface FileRouteTypes {
     | '/tensorboard'
     | '/volumes'
     | '/kaggle/accounts'
+    | '/kaggle/auto-runner'
     | '/kaggle/datasets'
     | '/kaggle/kernels'
   id:
@@ -281,6 +293,7 @@ export interface FileRouteTypes {
     | '/_authenticated/tensorboard/'
     | '/_authenticated/volumes/'
     | '/_authenticated/kaggle/accounts/'
+    | '/_authenticated/kaggle/auto-runner/'
     | '/_authenticated/kaggle/datasets/'
     | '/_authenticated/kaggle/kernels/'
   fileRoutesById: FileRoutesById
@@ -429,6 +442,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedKaggleAccountsIndexRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
+    '/_authenticated/kaggle/auto-runner/': {
+      id: '/_authenticated/kaggle/auto-runner/'
+      path: '/kaggle/auto-runner'
+      fullPath: '/kaggle/auto-runner/'
+      preLoaderRoute: typeof AuthenticatedKaggleAutoRunnerIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/kaggle/datasets/': {
       id: '/_authenticated/kaggle/datasets/'
       path: '/kaggle/datasets'
@@ -478,6 +498,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedTensorboardIndexRoute: typeof AuthenticatedTensorboardIndexRoute
   AuthenticatedVolumesIndexRoute: typeof AuthenticatedVolumesIndexRoute
   AuthenticatedKaggleAccountsIndexRoute: typeof AuthenticatedKaggleAccountsIndexRoute
+  AuthenticatedKaggleAutoRunnerIndexRoute: typeof AuthenticatedKaggleAutoRunnerIndexRoute
   AuthenticatedKaggleDatasetsIndexRoute: typeof AuthenticatedKaggleDatasetsIndexRoute
   AuthenticatedKaggleKernelsIndexRoute: typeof AuthenticatedKaggleKernelsIndexRoute
 }
@@ -491,6 +512,8 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedTensorboardIndexRoute: AuthenticatedTensorboardIndexRoute,
   AuthenticatedVolumesIndexRoute: AuthenticatedVolumesIndexRoute,
   AuthenticatedKaggleAccountsIndexRoute: AuthenticatedKaggleAccountsIndexRoute,
+  AuthenticatedKaggleAutoRunnerIndexRoute:
+    AuthenticatedKaggleAutoRunnerIndexRoute,
   AuthenticatedKaggleDatasetsIndexRoute: AuthenticatedKaggleDatasetsIndexRoute,
   AuthenticatedKaggleKernelsIndexRoute: AuthenticatedKaggleKernelsIndexRoute,
 }

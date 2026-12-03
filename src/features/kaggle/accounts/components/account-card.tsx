@@ -1,14 +1,26 @@
 import { useEffect, useMemo, useState } from 'react'
+import { useNavigate } from '@tanstack/react-router'
+import { open as openPath } from '@tauri-apps/plugin-shell'
 import {
   CheckCircle2,
+  ExternalLink,
+  Loader2,
   MoreHorizontal,
   Pencil,
+  Square,
   Trash2,
   UserCheck,
 } from 'lucide-react'
 import { toast } from 'sonner'
+import { useQueryClient } from '@tanstack/react-query'
+import * as kaggleApi from '@/lib/kaggle-api'
+import { useKaggleAutoRunnerStore } from '@/stores/kaggle-auto-runner-store'
 import { useKaggleStore } from '@/stores/kaggle-store'
-import type { KaggleAccount, KaggleQuota } from '@/lib/kaggle-types'
+import type {
+  KaggleAccount,
+  KaggleAccountRunningInfo,
+  KaggleQuota,
+} from '@/lib/kaggle-types'
 import {
   useKaggleQuota,
   useRemoveKaggleAccount,
@@ -34,6 +46,14 @@ import {
   CardHeader,
   CardTitle,
 } from '@/components/ui/card'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -222,6 +242,7 @@ type AccountCardProps = {
   isCurrent: boolean
   cacheVersion: number
   onEdit: (account: KaggleAccount) => void
+  runningInfo?: KaggleAccountRunningInfo
 }
 
 export function AccountCard({
@@ -229,26 +250,85 @@ export function AccountCard({
   isCurrent,
   cacheVersion,
   onEdit,
+  runningInfo,
 }: AccountCardProps) {
+  const navigate = useNavigate()
+  const queryClient = useQueryClient()
   const setCurrentAccountId = useKaggleStore((s) => s.setCurrentAccountId)
   const setActive = useSetKaggleActiveAccount()
   const removeAccount = useRemoveKaggleAccount()
   const [menuOpen, setMenuOpen] = useState(false)
+  const [showStopDialog, setShowStopDialog] = useState(false)
+  const cancelTask = useKaggleAutoRunnerStore((s) => s.cancelTask)
 
   const displayName = account.label || account.username || account.id
   const initial = (displayName.charAt(0) || '?').toUpperCase()
   const isManaged = account.source === 'managed'
+
+  const handleStopAllForAccount = async () => {
+    // 1. Cancel in Auto-Runner for this account
+    const runnerTasks = useKaggleAutoRunnerStore.getState().tasks
+    const matched = runnerTasks.filter(
+      (t) =>
+        t.accountId === account.id &&
+        (t.status === 'running' || t.status === 'launching')
+    )
+    for (const m of matched) {
+      cancelTask(m.id)
+    }
+
+    // 2. Programmatically stop all active kernels on Kaggle
+    const kernelsToStop = runningInfo?.kernels || []
+    if (kernelsToStop.length > 0) {
+      const toastId = toast.loading(
+        `Đang dừng ${kernelsToStop.length} phiên của "${displayName}" và giải phóng GPU...`
+      )
+      let stoppedCount = 0
+      for (const k of kernelsToStop) {
+        const fullRef = k.includes('/')
+          ? k
+          : account.username
+            ? `${account.username}/${k}`
+            : k
+        try {
+          await kaggleApi.stopKaggleKernel(account.id, fullRef)
+          stoppedCount++
+        } catch (e) {
+          console.error(`Lỗi khi dừng kernel ${k}:`, e)
+        }
+      }
+      toast.success(
+        `Đã dừng ${stoppedCount}/${kernelsToStop.length} phiên của tài khoản "${displayName}" và giải phóng GPU thành công!`,
+        { id: toastId }
+      )
+      void queryClient.invalidateQueries({
+        queryKey: ['kaggle', 'accounts-running-info'],
+      })
+    } else {
+      toast.info(`Đã hủy các tác vụ Auto-Runner của tài khoản "${displayName}"`)
+    }
+    setShowStopDialog(false)
+  }
 
   const handleSetActive = async () => {
     try {
       const username = await setActive.mutateAsync(account.id)
       toast.success(
         username
-          ? `Global CLI account set to "${username}"`
+          ? `Global CLI switched to "${username}" — terminal/krun will use this account`
           : 'Global CLI account updated'
       )
     } catch (error) {
       toast.error(`Failed to set active: ${error}`)
+    }
+  }
+
+  // Selecting the card also switches the global CLI (~/.kaggle) for managed
+  // accounts, so the terminal (krun etc.) follows the app selection.
+  const handleCardClick = () => {
+    setCurrentAccountId(account.id)
+    if (isManaged && !account.is_active_global && !setActive.isPending) {
+      void handleSetActive()
     }
   }
 
@@ -266,7 +346,7 @@ export function AccountCard({
       className={`flex h-full cursor-pointer flex-col transition-all hover:shadow-md ${
         isCurrent ? 'ring-2 ring-primary' : ''
       }`}
-      onClick={() => setCurrentAccountId(account.id)}
+      onClick={handleCardClick}
     >
       <CardHeader className='pb-2'>
         <div className='flex items-start justify-between gap-2'>
@@ -320,6 +400,22 @@ export function AccountCard({
                 <Pencil className='mr-2 h-4 w-4' />
                 Edit label
               </DropdownMenuItem>
+              {((runningInfo?.running_count ?? 0) > 0 ||
+                (runningInfo?.queued_count ?? 0) > 0) && (
+                <DropdownMenuItem
+                  className='text-destructive focus:text-destructive'
+                  onClick={() => {
+                    setMenuOpen(false)
+                    setShowStopDialog(true)
+                  }}
+                >
+                  <Square className='mr-2 h-4 w-4 fill-current' />
+                  Dừng các phiên (
+                  {(runningInfo?.running_count ?? 0) +
+                    (runningInfo?.queued_count ?? 0)}
+                  )
+                </DropdownMenuItem>
+              )}
               <DropdownMenuSeparator />
               {isManaged ? (
                 <AlertDialog>
@@ -372,6 +468,71 @@ export function AccountCard({
               ~/.kaggle
             </Badge>
           )}
+          {runningInfo && runningInfo.running_count > 0 ? (
+            <Badge
+              variant='default'
+              className='cursor-pointer gap-1.5 bg-emerald-600 text-xs font-semibold text-white shadow-sm transition-all hover:bg-emerald-700'
+              title={
+                runningInfo.kernels.length > 0
+                  ? `Running kernels:\n${runningInfo.kernels.join('\n')}\n\n(Click to view Kernels)`
+                  : 'Click to view Kernels'
+              }
+              onClick={(e) => {
+                e.stopPropagation()
+                setCurrentAccountId(account.id)
+                void navigate({ to: '/kaggle/kernels' })
+              }}
+            >
+              <span className='relative flex h-2 w-2'>
+                <span className='absolute inline-flex h-full w-full animate-ping rounded-full bg-white opacity-75'></span>
+                <span className='relative inline-flex h-2 w-2 rounded-full bg-white'></span>
+              </span>
+              {runningInfo.running_count} running
+            </Badge>
+          ) : runningInfo && runningInfo.queued_count > 0 ? (
+            <Badge
+              variant='secondary'
+              className='cursor-pointer gap-1 border border-amber-500/30 text-xs text-amber-600 hover:bg-amber-500/10 dark:text-amber-400'
+              title={
+                runningInfo.kernels.length > 0
+                  ? `Queued kernels:\n${runningInfo.kernels.join('\n')}\n\n(Click to view Kernels)`
+                  : 'Click to view Kernels'
+              }
+              onClick={(e) => {
+                e.stopPropagation()
+                setCurrentAccountId(account.id)
+                void navigate({ to: '/kaggle/kernels' })
+              }}
+            >
+              <Loader2 className='h-2.5 w-2.5 animate-spin' />
+              {runningInfo.queued_count} queued
+            </Badge>
+          ) : runningInfo ? (
+            <Badge
+              variant='outline'
+              className='border-dashed text-[11px] text-muted-foreground'
+            >
+              0 running
+            </Badge>
+          ) : null}
+          {runningInfo &&
+            (runningInfo.running_count > 0 || runningInfo.queued_count > 0) && (
+              <Button
+                variant='outline'
+                size='sm'
+                className='h-5 px-1.5 text-[10px] text-destructive border-destructive/40 hover:bg-destructive/10 gap-1'
+                title={`Dừng các phiên đang chạy/đợi của tài khoản ${displayName}`}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  setShowStopDialog(true)
+                }}
+              >
+                <Square className='h-2.5 w-2.5 fill-current' />
+                <span>
+                  Dừng ({runningInfo.running_count + runningInfo.queued_count})
+                </span>
+              </Button>
+            )}
           {account.key_hint && (
             <span className='font-mono text-[10px] text-muted-foreground'>
               {account.key_hint}
@@ -395,6 +556,118 @@ export function AccountCard({
         </div>
         <AccountNote accountId={account.id} />
       </CardContent>
+
+      <Dialog open={showStopDialog} onOpenChange={setShowStopDialog}>
+        <DialogContent
+          className='sm:max-w-md'
+          onClick={(e) => e.stopPropagation()}
+        >
+          <DialogHeader>
+            <DialogTitle className='flex items-center gap-2 text-destructive'>
+              <Square className='h-4 w-4 fill-current' />
+              <span>Dừng phiên tài khoản {displayName}</span>
+            </DialogTitle>
+            <DialogDescription className='text-xs'>
+              Tài khoản này đang có{' '}
+              <strong>{runningInfo?.running_count ?? 0} đang chạy</strong> và{' '}
+              <strong>{runningInfo?.queued_count ?? 0} đang chờ GPU</strong> trên Kaggle.
+            </DialogDescription>
+          </DialogHeader>
+
+          {runningInfo?.kernels && runningInfo.kernels.length > 0 ? (
+            <div className='space-y-2 py-2'>
+              <p className='text-xs font-medium text-muted-foreground'>
+                Danh sách các kernel đang hoạt động:
+              </p>
+              <div className='max-h-48 space-y-1.5 overflow-y-auto rounded-md border p-2 text-xs'>
+                {runningInfo.kernels.map((k) => {
+                  const fullRef = k.includes('/')
+                    ? k
+                    : `${account.username}/${k}`
+                  return (
+                    <div
+                      key={k}
+                      className='flex items-center justify-between gap-2 rounded bg-muted/40 p-1.5'
+                    >
+                      <span
+                        className='truncate font-mono text-[11px]'
+                        title={k}
+                      >
+                        {k}
+                      </span>
+                      <div className='flex items-center gap-1 shrink-0'>
+                        <Button
+                          variant='destructive'
+                          size='sm'
+                          className='h-6 text-[11px] gap-1 px-2'
+                          onClick={async () => {
+                            const toastId = toast.loading(`Đang dừng ${k}...`)
+                            try {
+                              await kaggleApi.stopKaggleKernel(account.id, fullRef)
+                              toast.success(`Đã dừng ${k} và giải phóng GPU!`, { id: toastId })
+                              void queryClient.invalidateQueries({
+                                queryKey: ['kaggle', 'accounts-running-info'],
+                              })
+                            } catch (e) {
+                              toast.error(`Lỗi: ${e}`, { id: toastId })
+                            }
+                          }}
+                        >
+                          <Square className='h-3 w-3 fill-current' />
+                          <span>Dừng</span>
+                        </Button>
+                        <Button
+                          variant='ghost'
+                          size='sm'
+                          className='h-6 text-[11px] px-1 text-muted-foreground hover:text-foreground'
+                          onClick={async () => {
+                            try {
+                              await openPath(
+                                `https://www.kaggle.com/code/${fullRef}`
+                              )
+                            } catch {
+                              window.open(
+                                `https://www.kaggle.com/code/${fullRef}`,
+                                '_blank'
+                              )
+                            }
+                          }}
+                          title='Mở web Kaggle'
+                        >
+                          <ExternalLink className='h-3 w-3' />
+                        </Button>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          ) : (
+            <p className='text-xs text-muted-foreground py-2'>
+              Không tìm thấy danh sách kernel cụ thể hoặc phiên đã kết thúc.
+            </p>
+          )}
+
+          <DialogFooter className='flex-col sm:flex-row gap-2'>
+            <Button
+              variant='outline'
+              size='sm'
+              onClick={() => setShowStopDialog(false)}
+            >
+              Đóng
+            </Button>
+            <Button
+              variant='destructive'
+              size='sm'
+              className='gap-1.5'
+              onClick={handleStopAllForAccount}
+            >
+              <Square className='h-3.5 w-3.5 fill-current' />
+              <span>Dừng tất cả & Giải phóng GPU</span>
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </Card>
   )
 }

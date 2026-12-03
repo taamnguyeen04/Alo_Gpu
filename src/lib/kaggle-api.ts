@@ -4,8 +4,10 @@ import type {
   KaggleAccount,
   KaggleActiveGlobal,
   KaggleQuota,
+  KaggleAccountRunningInfo,
   KaggleKernel,
   KaggleKernelStatus,
+  KaggleKernelVersion,
   KaggleKernelOutputFile,
   KaggleKernelPushConfig,
   KaggleDataset,
@@ -13,6 +15,7 @@ import type {
   KaggleProjectScan,
   KaggleRunProjectConfig,
   KaggleRunProjectResult,
+  KaggleAccountCommandResult,
 } from './kaggle-types'
 
 // CLI availability
@@ -61,6 +64,12 @@ export async function setKaggleActiveAccount(
   return invoke('kaggle_set_active_account', { accountId })
 }
 
+export async function getKaggleAccountsRunningInfo(
+  accountIds: string[] = []
+): Promise<KaggleAccountRunningInfo[]> {
+  return invoke('kaggle_accounts_running_info', { accountIds })
+}
+
 // Quota commands
 export async function getKaggleQuota(
   accountId: string
@@ -82,11 +91,43 @@ export async function getKaggleKernelStatus(
   return invoke('kaggle_kernel_status', { accountId, kernel })
 }
 
+export async function getKaggleKernelStatuses(
+  accountId: string,
+  kernels: string[]
+): Promise<KaggleKernelStatus[]> {
+  return invoke('kaggle_kernels_statuses', { accountId, kernels })
+}
+
+export async function getKaggleKernelVersions(
+  accountId: string,
+  kernel: string
+): Promise<KaggleKernelVersion[]> {
+  return invoke('kaggle_kernel_versions', { accountId, kernel })
+}
+
 export async function getKaggleKernelLogs(
   accountId: string,
   kernel: string
 ): Promise<string> {
   return invoke('kaggle_kernel_logs', { accountId, kernel })
+}
+
+export interface KaggleDownloadLogResult {
+  path: string
+  lines: number
+  bytes: number
+}
+
+export async function downloadKaggleFullLog(
+  accountId: string,
+  kernel: string,
+  destinationPath: string
+): Promise<KaggleDownloadLogResult> {
+  return invoke('kaggle_download_full_log', {
+    accountId,
+    kernel,
+    destinationPath,
+  })
 }
 
 export async function listKaggleKernelOutputFiles(
@@ -117,6 +158,20 @@ export async function downloadKaggleKernelOutput(
     file,
     path,
   })
+}
+
+export async function stopKaggleKernel(
+  accountId: string,
+  kernel: string
+): Promise<boolean> {
+  return invoke('kaggle_stop_kernel', {
+    accountId,
+    kernel,
+  })
+}
+
+export async function openPathInSystem(path: string): Promise<void> {
+  return invoke('open_path_in_system', { path })
 }
 
 // Local folder listing (pick code file for push)
@@ -194,4 +249,16 @@ export async function runKaggleProject(
   config: KaggleRunProjectConfig
 ): Promise<KaggleRunProjectResult> {
   return invoke('kaggle_run_project', { accountId, projectRoot, config })
+}
+
+export async function runKaggleAccountCommand(
+  accountId: string,
+  workingDir: string,
+  command: string
+): Promise<KaggleAccountCommandResult> {
+  return invoke('kaggle_run_account_command', {
+    accountId,
+    workingDir,
+    command,
+  })
 }

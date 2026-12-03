@@ -5,6 +5,8 @@ use std::process::Command;
 pub struct Volume {
     pub name: String,
     pub created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -19,6 +21,50 @@ pub struct FileItem {
 /// List all Modal volumes
 #[tauri::command]
 pub async fn list_volumes(profile: Option<String>) -> Result<Vec<Volume>, String> {
+    // Attempt to query via Python Modal SDK to get exact VolumeFsVersion (v1 vs v2)
+    let py_code = r#"
+import asyncio, json, sys
+from datetime import datetime
+try:
+    import modal
+    from modal.volume import _Volume
+    from modal_proto import api_pb2
+
+    async def get_vols():
+        vols = await _Volume.objects.list()
+        result = []
+        for v in vols:
+            meta = getattr(v, '_metadata', None)
+            ver = 1
+            if meta and meta.version == api_pb2.VolumeFsVersion.VOLUME_FS_VERSION_V2:
+                ver = 2
+            c_at = ''
+            if meta and meta.creation_info and meta.creation_info.created_at:
+                c_at = datetime.fromtimestamp(meta.creation_info.created_at).astimezone().strftime('%Y-%m-%d %H:%M:%S%z')
+            result.append({'name': v.name, 'created_at': c_at, 'version': ver})
+        return result
+
+    print(json.dumps(asyncio.run(get_vols())))
+except Exception:
+    sys.exit(1)
+"#;
+
+    let mut py_cmd = crate::utils::create_command("python");
+    py_cmd.env("PYTHONIOENCODING", "utf-8");
+    if let Some(ref p) = profile {
+        py_cmd.env("MODAL_PROFILE", p);
+    }
+    py_cmd.args(["-c", py_code]);
+
+    if let Ok(output) = py_cmd.output() {
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if let Ok(volumes) = serde_json::from_str::<Vec<Volume>>(&stdout) {
+                return Ok(volumes);
+            }
+        }
+    }
+
     let mut cmd = crate::utils::create_command("modal");
     cmd.env("PYTHONIOENCODING", "utf-8");
     cmd.args(["volume", "list", "--json"]);
@@ -52,6 +98,7 @@ pub async fn list_volumes(profile: Option<String>) -> Result<Vec<Volume>, String
             volumes.push(Volume {
                 name,
                 created_at: created,
+                version: None,
             });
         }
     }
@@ -104,12 +151,17 @@ pub async fn volume_ls(volume_name: String, path: Option<String>) -> Result<Vec<
     Ok(files)
 }
 
-/// Create a new volume
+/// Create a new volume (supports version 1 or 2)
 #[tauri::command]
-pub async fn volume_create(name: String) -> Result<(), String> {
+pub async fn volume_create(name: String, version: Option<u32>) -> Result<(), String> {
+    let mut args = vec!["volume".to_string(), "create".to_string(), name];
+    if let Some(v) = version {
+        args.push(format!("--version={}", v));
+    }
+
     let output = crate::utils::create_command("modal")
         .env("PYTHONIOENCODING", "utf-8")
-        .args(["volume", "create", &name])
+        .args(&args)
         .output()
         .map_err(|e| format!("Failed to execute modal: {}", e))?;
 

@@ -1,5 +1,5 @@
 // Hooks for Kaggle API
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useQuery, useMutation, useQueryClient, keepPreviousData } from '@tanstack/react-query'
 import { useKaggleStore } from '@/stores/kaggle-store'
 import * as kaggleApi from '@/lib/kaggle-api'
 import type {
@@ -7,25 +7,23 @@ import type {
   KaggleRunProjectConfig,
 } from '@/lib/kaggle-types'
 
-// Log buffers can get huge in long runs — keep the tail only when rendering
-const MAX_LOG_LENGTH = 300000
-
-function dataCap300k(log: string): string {
-  if (!log || log.length <= MAX_LOG_LENGTH) return log
-  return log.slice(-MAX_LOG_LENGTH)
-}
-
 // Query keys
 export const kaggleKeys = {
   cliAvailable: ['kaggleCliAvailable'] as const,
   accounts: ['kaggleAccounts'] as const,
   activeGlobal: ['kaggleActiveGlobal'] as const,
   quota: (accountId?: string) => ['kaggleQuota', accountId] as const,
+  runningInfo: (accountIds?: string[]) =>
+    ['kaggleAccountsRunningInfo', accountIds] as const,
   // Reserved for later milestones:
   datasets: (accountId?: string) => ['kaggleDatasets', accountId] as const,
   kernels: (accountId?: string) => ['kaggleKernels', accountId] as const,
   kernelStatus: (accountId?: string, kernel?: string) =>
     ['kaggleKernelStatus', accountId, kernel] as const,
+  kernelStatuses: (accountId?: string, kernels?: string[]) =>
+    ['kaggleKernelStatuses', accountId, (kernels || []).slice(0, 50).join(',')] as const,
+  kernelVersions: (accountId?: string, kernel?: string) =>
+    ['kaggleKernelVersions', accountId, kernel] as const,
   kernelLogs: (accountId?: string, kernel?: string) =>
     ['kaggleKernelLogs', accountId, kernel] as const,
   kernelFiles: (accountId?: string, kernel?: string) =>
@@ -77,6 +75,19 @@ export function useKaggleQuota(accountId?: string) {
     queryKey: kaggleKeys.quota(accountId),
     queryFn: () => kaggleApi.getKaggleQuota(accountId as string),
     enabled: !!accountId,
+    staleTime: 60000,
+  })
+}
+
+export function useKaggleAccountsRunningInfo(
+  accountIds: string[] = [],
+  opts?: ConditionalQueryOpts
+) {
+  return useQuery({
+    queryKey: kaggleKeys.runningInfo(accountIds),
+    queryFn: () => kaggleApi.getKaggleAccountsRunningInfo(accountIds),
+    enabled: opts?.enabled ?? true,
+    refetchInterval: opts?.refetchInterval ?? false,
     staleTime: 60000,
   })
 }
@@ -169,6 +180,41 @@ export function useKaggleKernelStatus(
   })
 }
 
+/** Batch statuses for the kernels table (fast Python SDK with connection pooling). */
+export function useKaggleKernelStatuses(
+  accountId?: string,
+  kernels?: string[],
+  opts?: ConditionalQueryOpts
+) {
+  const targetKernels = (kernels ?? []).slice(0, 50)
+  return useQuery({
+    queryKey: kaggleKeys.kernelStatuses(accountId, targetKernels),
+    queryFn: () =>
+      kaggleApi.getKaggleKernelStatuses(
+        accountId as string,
+        targetKernels
+      ),
+    placeholderData: keepPreviousData,
+    staleTime: 60000,
+    enabled: !!accountId && targetKernels.length > 0 && (opts?.enabled ?? true),
+    refetchInterval: opts?.refetchInterval ?? false,
+  })
+}
+
+export function useKaggleKernelVersions(
+  accountId?: string,
+  kernel?: string,
+  opts?: ConditionalQueryOpts
+) {
+  return useQuery({
+    queryKey: kaggleKeys.kernelVersions(accountId, kernel),
+    queryFn: () =>
+      kaggleApi.getKaggleKernelVersions(accountId as string, kernel as string),
+    enabled: !!accountId && !!kernel && (opts?.enabled ?? true),
+    staleTime: 5000,
+  })
+}
+
 export function useKaggleKernelLogs(
   accountId?: string,
   kernel?: string,
@@ -180,7 +226,20 @@ export function useKaggleKernelLogs(
       kaggleApi.getKaggleKernelLogs(accountId as string, kernel as string),
     enabled: !!accountId && !!kernel && (opts?.enabled ?? true),
     refetchInterval: opts?.refetchInterval ?? false,
-    select: dataCap300k,
+  })
+}
+
+export function useDownloadKaggleFullLog() {
+  return useMutation({
+    mutationFn: ({
+      accountId,
+      kernel,
+      destinationPath,
+    }: {
+      accountId: string
+      kernel: string
+      destinationPath: string
+    }) => kaggleApi.downloadKaggleFullLog(accountId, kernel, destinationPath),
   })
 }
 

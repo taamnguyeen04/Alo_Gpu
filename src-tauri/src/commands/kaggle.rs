@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
-use log::{info, error};
+use log::{info, warn, error};
 use tauri::{AppHandle, Manager};
 
 // ---------------------------------------------------------------------------
@@ -35,6 +35,14 @@ pub struct KaggleQuota {
     pub remaining_hours: f64,
     pub total_hours: f64,
     pub refresh_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountRunningInfo {
+    pub account_id: String,
+    pub running_count: usize,
+    pub queued_count: usize,
+    pub kernels: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -226,6 +234,34 @@ fn kaggle_command_for_account(app: &AppHandle, account_id: &str) -> Result<Comma
                 // from ~/.kaggle itself thanks to the CLI's built-in OAuth
                 // credentials flow).
             }
+        }
+        Ok(cmd)
+    } else {
+        Err(format!("Account not found: {}", account_id))
+    }
+}
+
+fn python_command_for_account(app: &AppHandle, account_id: &str) -> Result<Command, String> {
+    if let Some(meta) = try_read_account_meta_for(app, account_id) {
+        let dir = account_dir(app, account_id)?;
+        let mut cmd = crate::utils::create_command("python");
+        cmd.env("PYTHONIOENCODING", "utf-8");
+        match meta.auth_method.as_str() {
+            "legacy_key" => {
+                cmd.env("KAGGLE_CONFIG_DIR", &dir);
+                cmd.env_remove("KAGGLE_API_TOKEN");
+            }
+            "api_token" => {
+                let token_path = dir.join("token");
+                let token = fs::read_to_string(&token_path)
+                    .map_err(|e| format!("Failed to read token file: {}", e))?
+                    .trim()
+                    .to_string();
+                cmd.env("KAGGLE_API_TOKEN", token);
+                cmd.env_remove("KAGGLE_USERNAME");
+                cmd.env_remove("KAGGLE_KEY");
+            }
+            _ => {}
         }
         Ok(cmd)
     } else {
@@ -918,6 +954,15 @@ pub struct KaggleKernelOutputFile {
     pub creation_date: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KaggleKernelVersion {
+    pub version_number: u32,
+    pub title: String,
+    pub status: String,
+    pub created_at: String,
+    pub is_current: bool,
+}
+
 /// What the app writes into `kernel-metadata.json` before `kernels push`.
 /// Keys follow the kaggle CLI 2.x metadata format (snake_case).
 #[derive(Debug, Clone, Deserialize)]
@@ -1067,10 +1112,20 @@ fn resolve_username_for(app: &AppHandle, account_id: &str) -> Result<String, Str
 pub async fn kaggle_kernels(app: AppHandle, account_id: String) -> Result<Vec<KaggleKernel>, String> {
     info!("Listing Kaggle kernels for account: {}", account_id);
 
-    // Primary: JSON (kaggle >= 2.x)
+    // Primary: JSON (kaggle >= 2.x) - sorted by dateRun so running/recent kernels are always first
     let out = run_command(
         kaggle_command_for_account(&app, &account_id)?,
-        &["kernels", "list", "-m", "--format", "json"],
+        &[
+            "kernels",
+            "list",
+            "-m",
+            "--sort-by",
+            "dateRun",
+            "--page-size",
+            "100",
+            "--format",
+            "json",
+        ],
     )?;
     if out.status.success() {
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
@@ -1102,7 +1157,16 @@ pub async fn kaggle_kernels(app: AppHandle, account_id: String) -> Result<Vec<Ka
     // Fallback: CSV (quote-aware)
     let out2 = run_command(
         kaggle_command_for_account(&app, &account_id)?,
-        &["kernels", "list", "-m", "-v"],
+        &[
+            "kernels",
+            "list",
+            "-m",
+            "--sort-by",
+            "dateRun",
+            "--page-size",
+            "100",
+            "-v",
+        ],
     )?;
     if !out2.status.success() {
         let stderr2 = String::from_utf8_lossy(&out2.stderr).to_string();
@@ -1160,6 +1224,108 @@ fn parse_kernel_status(kernel: &str, stdout: &str) -> KaggleKernelStatus {
     }
 }
 
+fn kaggle_kernel_status_impl(
+    app: &AppHandle,
+    account_id: &str,
+    kernel: &str,
+) -> Result<KaggleKernelStatus, String> {
+    // 1. Try python SDK first
+    if let Ok(mut cmd) = python_command_for_account(app, account_id) {
+        let py_script = r#"
+import sys, datetime, socket, time
+socket.setdefaulttimeout(20.0)
+try:
+    from kagglesdk.kaggle_client import KaggleClient
+    from kagglesdk.kernels.types.kernels_api_service import (
+        ApiGetKernelSessionStatusRequest, ApiListKernelSessionOutputRequest
+    )
+    ref = sys.argv[1]
+    if '/' in ref:
+        u, s = ref.split('/', 1)
+        client = KaggleClient()
+        st = ''
+        fm = ''
+        for attempt in range(3):
+            try:
+                req = ApiGetKernelSessionStatusRequest()
+                req.user_name = u
+                req.kernel_slug = s
+                res = client.kernels.kernels_api_client.get_kernel_session_status(req)
+                raw_st = str(res.status).replace('KernelWorkerStatus.', '').lower()
+                if raw_st and raw_st not in ('none', 'unknown'):
+                    st = raw_st
+                    fm = getattr(res, 'failure_message', '') or ''
+                    break
+            except Exception as e:
+                err_s = str(e)
+                if '429' in err_s and attempt < 2:
+                    time.sleep(1.2 * (attempt + 1))
+                    continue
+                fm = err_s
+                break
+
+        if not st or st == 'unknown':
+            try:
+                oreq = ApiListKernelSessionOutputRequest()
+                oreq.user_name = u
+                oreq.kernel_slug = s
+                ores = client.kernels.kernels_api_client.list_kernel_session_output(oreq)
+                files = ores.files or []
+                log_str = (ores.log or '').lower()
+                if files or 'writing' in log_str or 'successfully' in log_str or '[nbconvertapp]' in log_str:
+                    if ('traceback (most recent call last)' in log_str[-5000:] or 'traceback' in log_str[-2500:]) and 'success' not in log_str[-500:]:
+                        st = 'error'
+                        fm = 'Error detected in output log'
+                    else:
+                        st = 'complete'
+                        fm = ''
+            except Exception:
+                pass
+
+        if st:
+            print(f'STATUS:{st}|FM:{fm}')
+            sys.exit(0)
+except Exception:
+    pass
+sys.exit(1)
+"#;
+        cmd.args(["-c", py_script, kernel]);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                if let Some(pos) = stdout.find("STATUS:") {
+                    let rest = &stdout[pos + 7..];
+                    let (st, fm) = if let Some(sep) = rest.find("|FM:") {
+                        (&rest[..sep], rest[sep + 4..].trim())
+                    } else {
+                        (rest.trim(), "")
+                    };
+                    return Ok(KaggleKernelStatus {
+                        kernel: kernel.to_string(),
+                        status: st.trim().to_string(),
+                        failure_message: fm.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Fallback to CLI
+    let out = run_command(
+        kaggle_command_for_account(app, account_id)?,
+        &["kernels", "status", kernel],
+    )?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    if out.status.success() {
+        Ok(parse_kernel_status(kernel, &stdout))
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        // CLI also prints the informative part to stderr — surface it
+        Err(format!("kaggle kernels status failed: {}", stderr.trim()))
+    }
+}
+
 #[tauri::command]
 pub async fn kaggle_kernel_status(
     app: AppHandle,
@@ -1167,18 +1333,466 @@ pub async fn kaggle_kernel_status(
     kernel: String,
 ) -> Result<KaggleKernelStatus, String> {
     info!("Kaggle kernel status: {} ({})", kernel, account_id);
-    let out = run_command(
-        kaggle_command_for_account(&app, &account_id)?,
-        &["kernels", "status", &kernel],
-    )?;
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    if out.status.success() {
-        Ok(parse_kernel_status(&kernel, &stdout))
-    } else {
-        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-        // CLI also prints the informative part to stderr — surface it
-        Err(format!("kaggle kernels status failed: {}", stderr.trim()))
+    kaggle_kernel_status_impl(&app, &account_id, &kernel)
+}
+
+/// Batch status for the kernels table: queries all kernel statuses in a single
+/// fast Python SDK process with connection pooling and ThreadPoolExecutor.
+#[tauri::command]
+pub async fn kaggle_kernels_statuses(
+    app: AppHandle,
+    account_id: String,
+    kernels: Vec<String>,
+) -> Result<Vec<KaggleKernelStatus>, String> {
+    info!(
+        "Kaggle kernel statuses batch: {} kernels ({})",
+        kernels.len(),
+        account_id
+    );
+
+    let valid_kernels: Vec<String> = kernels
+        .into_iter()
+        .filter(|k| !k.trim().is_empty() && k.contains('/'))
+        .collect();
+
+    if valid_kernels.is_empty() {
+        return Ok(Vec::new());
     }
+
+    // 1. Try fast Python SDK batch
+    let python_results: Option<Vec<KaggleKernelStatus>> = (|| -> Option<Vec<KaggleKernelStatus>> {
+        let mut cmd = python_command_for_account(&app, &account_id).ok()?;
+        let py_script = r#"
+import sys, json, time, socket
+socket.setdefaulttimeout(20.0)
+from concurrent.futures import ThreadPoolExecutor
+import datetime
+
+try:
+    from kagglesdk.kaggle_client import KaggleClient
+    from kagglesdk.kernels.types.kernels_api_service import (
+        ApiGetKernelSessionStatusRequest, ApiListKernelSessionOutputRequest
+    )
+
+    client = KaggleClient()
+    raw = sys.stdin.read()
+    refs = json.loads(raw) if raw.strip() else []
+
+    def check_one(ref):
+        if not ref or '/' not in ref:
+            return {'kernel': ref, 'status': 'unknown', 'failure_message': ''}
+        u, s = ref.split('/', 1)
+        st = ''
+        fm = ''
+        for attempt in range(3):
+            try:
+                req = ApiGetKernelSessionStatusRequest()
+                req.user_name = u
+                req.kernel_slug = s
+                res = client.kernels.kernels_api_client.get_kernel_session_status(req)
+                raw_st = str(res.status).replace('KernelWorkerStatus.', '').lower()
+                if raw_st and raw_st not in ('none', 'unknown'):
+                    st = raw_st
+                    fm = getattr(res, 'failure_message', '') or ''
+                    break
+            except Exception as e:
+                err_s = str(e)
+                if '429' in err_s and attempt < 2:
+                    time.sleep(1.2 * (attempt + 1))
+                    continue
+                fm = err_s
+                break
+
+        # Fallback to list_kernel_session_output if 429 or status unknown
+        if not st or st == 'unknown':
+            try:
+                oreq = ApiListKernelSessionOutputRequest()
+                oreq.user_name = u
+                oreq.kernel_slug = s
+                ores = client.kernels.kernels_api_client.list_kernel_session_output(oreq)
+                files = ores.files or []
+                log_str = (ores.log or '').lower()
+                if files or 'writing' in log_str or 'successfully' in log_str or '[nbconvertapp]' in log_str:
+                    if ('traceback (most recent call last)' in log_str[-5000:] or 'traceback' in log_str[-2500:]) and 'success' not in log_str[-500:]:
+                        st = 'error'
+                        fm = 'Error detected in output log'
+                    else:
+                        st = 'complete'
+                        fm = ''
+            except Exception:
+                pass
+
+        return {'kernel': ref, 'status': st or 'unknown', 'failure_message': fm}
+
+    workers = min(4, max(len(refs), 1))
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        results = list(ex.map(check_one, refs))
+
+    print('JSON_START' + json.dumps(results) + 'JSON_END')
+except Exception as e:
+    print('ERROR:', e, file=sys.stderr)
+"#;
+        cmd.args(["-c", py_script]);
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().ok()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            let input_json = serde_json::to_string(&valid_kernels).ok()?;
+            let _ = stdin.write_all(input_json.as_bytes());
+        }
+        let out = child.wait_with_output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let s = stdout.find("JSON_START")?;
+        let e = stdout.rfind("JSON_END")?;
+        if e <= s + 10 {
+            return None;
+        }
+        let json_str = &stdout[s + 10..e];
+        serde_json::from_str::<Vec<KaggleKernelStatus>>(json_str).ok()
+    })();
+
+    if let Some(mut list) = python_results {
+        list.sort_by(|a, b| a.kernel.cmp(&b.kernel));
+        return Ok(list);
+    }
+
+    // 2. Fallback to CLI with rate pacing
+    warn!("Python SDK batch status failed, falling back to paced CLI");
+    let mut entries = Vec::new();
+    for kernel in valid_kernels {
+        let entry = match kaggle_kernel_status_impl(&app, &account_id, &kernel) {
+            Ok(s) => s,
+            Err(_) => KaggleKernelStatus {
+                kernel: kernel.clone(),
+                status: "unknown".to_string(),
+                failure_message: String::new(),
+            },
+        };
+        entries.push(entry);
+        std::thread::sleep(std::time::Duration::from_millis(120));
+    }
+    entries.sort_by(|a, b| a.kernel.cmp(&b.kernel));
+    Ok(entries)
+}
+
+#[tauri::command]
+pub async fn kaggle_kernel_versions(
+    app: AppHandle,
+    account_id: String,
+    kernel: String,
+) -> Result<Vec<KaggleKernelVersion>, String> {
+    info!("Kaggle kernel versions: {} ({})", kernel, account_id);
+
+    let versions = (|| -> Option<Vec<KaggleKernelVersion>> {
+        let mut cmd = python_command_for_account(&app, &account_id).ok()?;
+        let py_script = r#"
+import sys, json, time
+try:
+    from kaggle.api.kaggle_api_extended import KaggleApi
+    from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest, ApiGetKernelSessionStatusRequest
+    api = KaggleApi()
+    api.authenticate()
+    u, k, _ = api.parse_kernel_string(sys.argv[1])
+    with api.build_kaggle_client() as client:
+        # 1. Fetch kernel metadata with 429 retry
+        kres = None
+        for attempt in range(3):
+            try:
+                kreq = ApiGetKernelRequest()
+                kreq.user_name = u
+                kreq.kernel_slug = k
+                kres = client.kernels.kernels_api_client.get_kernel(kreq)
+                break
+            except Exception as e:
+                if '429' in str(e) and attempt < 2:
+                    time.sleep(1.2)
+                    continue
+                if attempt == 2:
+                    raise
+
+        if not kres or not kres.metadata:
+            sys.exit(1)
+
+        current_ver = kres.metadata.current_version_number or 1
+        last_run_time = str(kres.metadata.last_run_time or '')
+
+        # 2. Fetch session status in isolated try/catch so 429 never crashes version retrieval
+        latest_status = 'complete'
+        for attempt in range(2):
+            try:
+                sreq = ApiGetKernelSessionStatusRequest()
+                sreq.user_name = u
+                sreq.kernel_slug = k
+                sres = client.kernels.kernels_api_client.get_kernel_session_status(sreq)
+                raw_st = str(sres.status).replace('KernelWorkerStatus.', '').lower()
+                if raw_st and raw_st != 'none':
+                    latest_status = raw_st
+                break
+            except Exception as e:
+                if '429' in str(e) and attempt == 0:
+                    time.sleep(1.2)
+                    continue
+                break
+
+        versions = []
+        for v in range(current_ver, 0, -1):
+            is_current = (v == current_ver)
+            st = latest_status if is_current else 'complete'
+            versions.append({
+                'version_number': v,
+                'title': f'Version {v}' + (' (Latest)' if is_current else ''),
+                'status': st,
+                'created_at': last_run_time if is_current else '',
+                'is_current': is_current
+            })
+        if versions:
+            print('JSON_START' + json.dumps(versions) + 'JSON_END')
+except Exception as e:
+    print('ERROR:', e, file=sys.stderr)
+"#;
+        cmd.args(["-c", py_script, &kernel]);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let out = cmd.output().ok()?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let s = stdout.find("JSON_START")?;
+        let e = stdout.rfind("JSON_END")?;
+        if e <= s + 10 {
+            return None;
+        }
+        let json_str = &stdout[s + 10..e];
+        serde_json::from_str::<Vec<KaggleKernelVersion>>(json_str).ok()
+    })();
+
+    if let Some(list) = versions {
+        return Ok(list);
+    }
+
+    // Fallback: return Version 1 only if Python command failed entirely
+    Ok(vec![KaggleKernelVersion {
+        version_number: 1,
+        title: "Version 1 (Latest)".to_string(),
+        status: "complete".to_string(),
+        created_at: String::new(),
+        is_current: true,
+    }])
+}
+
+#[tauri::command]
+pub async fn kaggle_accounts_running_info(
+    app: AppHandle,
+    account_ids: Vec<String>,
+) -> Result<Vec<AccountRunningInfo>, String> {
+    info!(
+        "Checking running kernels info for {} accounts",
+        account_ids.len()
+    );
+
+    let target_ids: Vec<String> = if account_ids.is_empty() {
+        let root = accounts_root(&app)?;
+        if root.is_dir() {
+            let mut ids = Vec::new();
+            if let Ok(entries) = fs::read_dir(&root) {
+                for entry in entries.flatten() {
+                    if entry.path().is_dir() {
+                        if let Some(name) = entry.file_name().to_str() {
+                            ids.push(name.to_string());
+                        }
+                    }
+                }
+            }
+            ids.sort();
+            ids
+        } else {
+            Vec::new()
+        }
+    } else {
+        account_ids
+    };
+
+    if target_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut payload: Vec<serde_json::Value> = Vec::new();
+    for id in &target_ids {
+        if let Some(meta) = try_read_account_meta_for(&app, id) {
+            let dir = match account_dir(&app, id) {
+                Ok(d) => d,
+                Err(_) => continue,
+            };
+            let secret = match meta.auth_method.as_str() {
+                "legacy_key" => {
+                    read_kaggle_json(&dir.join("kaggle.json"))
+                        .map(|(_, k)| k)
+                        .unwrap_or_default()
+                }
+                "api_token" => {
+                    fs::read_to_string(dir.join("token"))
+                        .map(|t| t.trim().to_string())
+                        .unwrap_or_default()
+                }
+                _ => String::new(),
+            };
+            if !meta.username.is_empty() && !secret.is_empty() {
+                payload.push(serde_json::json!({
+                    "id": id,
+                    "username": meta.username,
+                    "auth_method": meta.auth_method,
+                    "secret": secret,
+                }));
+            }
+        }
+    }
+
+    if payload.is_empty() {
+        return Ok(target_ids
+            .into_iter()
+            .map(|id| AccountRunningInfo {
+                account_id: id,
+                running_count: 0,
+                queued_count: 0,
+                kernels: Vec::new(),
+            })
+            .collect());
+    }
+
+    let input_json = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+
+    let py_script = r#"
+import sys, json, datetime, time
+from concurrent.futures import ThreadPoolExecutor
+
+try:
+    sys.stdout.reconfigure(encoding='utf-8')
+    from kagglesdk.kaggle_client import KaggleClient, KaggleEnv
+    from kagglesdk.kernels.types.kernels_api_service import (
+        ApiListKernelsRequest,
+        KernelsListSortType,
+        ApiGetKernelSessionStatusRequest,
+        KernelsListViewType,
+    )
+
+    raw = sys.stdin.read()
+    if not raw.strip():
+        print('JSON_START[]JSON_END')
+        sys.exit(0)
+    input_data = json.loads(raw)
+
+    def check_account(acc):
+        acc_id = acc.get('id', '')
+        username = acc.get('username', '')
+        auth_method = acc.get('auth_method', 'api_token')
+        secret = acc.get('secret', '')
+
+        if not username or not secret:
+            return {'account_id': acc_id, 'running_count': 0, 'queued_count': 0, 'kernels': []}
+
+        try:
+            if auth_method == 'legacy_key':
+                client = KaggleClient(env=KaggleEnv.PROD, username=username, password=secret)
+            else:
+                client = KaggleClient(env=KaggleEnv.PROD, username=username, api_token=secret)
+
+            req = ApiListKernelsRequest()
+            req.page_size = 6
+            req.sort_by = KernelsListSortType.DATE_RUN
+            req.group = KernelsListViewType.PROFILE
+            res = client.kernels.kernels_api_client.list_kernels(req)
+
+            running = []
+            queued = []
+            now = datetime.datetime.now(datetime.timezone.utc)
+            for k in (res.kernels or []):
+                if k.last_run_time:
+                    lr = k.last_run_time
+                    if lr.tzinfo is None:
+                        lr = lr.replace(tzinfo=datetime.timezone.utc)
+                    if (now - lr).total_seconds() > 14 * 3600:
+                        continue
+                ref = getattr(k, 'ref', '')
+                if '/' not in ref:
+                    continue
+                u, s = ref.split('/', 1)
+                st = ''
+                for attempt in range(3):
+                    try:
+                        sreq = ApiGetKernelSessionStatusRequest()
+                        sreq.user_name = u
+                        sreq.kernel_slug = s
+                        sres = client.kernels.kernels_api_client.get_kernel_session_status(sreq)
+                        st = str(sres.status).replace('KernelWorkerStatus.', '').lower()
+                        break
+                    except Exception as e:
+                        if '429' in str(e) and attempt < 2:
+                            time.sleep(1.2 * (attempt + 1))
+                            continue
+                        break
+
+                if st in ('running', 'starting', 'preparing'):
+                    running.append(ref)
+                elif st == 'queued':
+                    queued.append(ref)
+            return {'account_id': acc_id, 'running_count': len(running), 'queued_count': len(queued), 'kernels': running + queued}
+        except Exception:
+            return {'account_id': acc_id, 'running_count': 0, 'queued_count': 0, 'kernels': []}
+
+    workers = min(12, max(len(input_data), 1))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        results = list(executor.map(check_account, input_data))
+
+    print('JSON_START' + json.dumps(results) + 'JSON_END')
+except Exception as e:
+    print('ERROR:', e, file=sys.stderr)
+"#;
+
+    let mut cmd = crate::utils::create_command("python");
+    cmd.env("PYTHONIOENCODING", "utf-8");
+    cmd.args(["-c", py_script]);
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    if let Ok(mut child) = cmd.spawn() {
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            let _ = stdin.write_all(input_json.as_bytes());
+        }
+
+        if let Ok(out) = child.wait_with_output() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if let Some(s) = stdout.find("JSON_START") {
+                if let Some(e) = stdout.rfind("JSON_END") {
+                    if e > s + 10 {
+                        let json_str = &stdout[s + 10..e];
+                        if let Ok(mut list) = serde_json::from_str::<Vec<AccountRunningInfo>>(json_str) {
+                            for id in &target_ids {
+                                if !list.iter().any(|item| &item.account_id == id) {
+                                    list.push(AccountRunningInfo {
+                                        account_id: id.clone(),
+                                        running_count: 0,
+                                        queued_count: 0,
+                                        kernels: Vec::new(),
+                                    });
+                                }
+                            }
+                            return Ok(list);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(target_ids
+        .into_iter()
+        .map(|id| AccountRunningInfo {
+            account_id: id,
+            running_count: 0,
+            queued_count: 0,
+            kernels: Vec::new(),
+        })
+        .collect())
 }
 
 #[tauri::command]
@@ -1188,16 +1802,298 @@ pub async fn kaggle_kernel_logs(
     kernel: String,
 ) -> Result<String, String> {
     info!("Kaggle kernel logs: {} ({})", kernel, account_id);
+
+    // 1. Try Python SDK: Full persisted log first (handles versions + latest), then SSE live stream if running
+    let py_logs = (|| -> Option<String> {
+        let mut cmd = python_command_for_account(&app, &account_id).ok()?;
+        let py_script = r#"
+import sys, json, os, socket, time
+socket.setdefaulttimeout(30.0)
+try:
+    kernel_ref = sys.argv[1]
+    from kaggle.api.kaggle_api_extended import KaggleApi
+    from kagglesdk.kernels.types.kernels_api_service import ApiListKernelSessionOutputRequest
+    api = KaggleApi()
+    api.authenticate()
+    owner, slug, ver = api.parse_kernel_string(kernel_ref)
+
+    # 1. Full persisted session log (handles specific version like 'v3' or latest)
+    raw_log = ""
+    with api.build_kaggle_client() as client:
+        req = ApiListKernelSessionOutputRequest()
+        req.user_name = owner
+        req.kernel_slug = slug
+        if ver is not None:
+            v_clean = str(ver).lstrip('v')
+            req.version_label = 'v' + v_clean
+        for attempt in range(3):
+            try:
+                res = client.kernels.kernels_api_client.list_kernel_session_output(req)
+                if res.log and res.log.strip() and res.log.strip() != '[]':
+                    raw_log = res.log
+                    print('FULL_START' + raw_log + 'FULL_END')
+                    sys.exit(0)
+                break
+            except Exception as e:
+                if '429' in str(e) and attempt < 2:
+                    time.sleep(1.2)
+                    continue
+                break
+
+    # If this is a specific past version and its log was empty or '[]', exit with empty JSON array
+    if ver is not None:
+        print('JSON_START[]JSON_END')
+        sys.exit(0)
+
+    # 2. If no version specified (latest run) and log is empty (actively RUNNING), stream live events via SSE
+    with api.build_kaggle_client() as client:
+        http = client._http_client
+        http._init_session()
+        base = http._endpoint
+        url = f'{base}/v1/kernels/logs/stream/{owner}/{slug}'
+        headers = dict(http._session.headers)
+        headers['Accept'] = 'text/event-stream, */*'
+        headers.pop('Content-Type', None)
+
+        resp = None
+        for attempt in range(2):
+            try:
+                resp = http._session.get(url, stream=True, headers=headers, auth=http._session.auth, timeout=(5, 4))
+                if resp.status_code == 429:
+                    time.sleep(1.5)
+                    continue
+                break
+            except Exception:
+                time.sleep(1.0)
+
+        if not resp or resp.status_code != 200:
+            sys.exit(1)
+
+        lines = []
+        try:
+            raw_sock = resp.raw._fp.fp.raw._sock
+            raw_sock.settimeout(2.5)
+            for line in resp.iter_lines(decode_unicode=True):
+                if not line:
+                    continue
+                if line.startswith('data:'):
+                    payload = line[5:].strip()
+                    if payload == '[END_OF_LOG]':
+                        break
+                    try:
+                        ev = json.loads(payload)
+                        lines.append(ev)
+                    except:
+                        lines.append({'stream_name': 'stdout', 'time': 0, 'data': payload})
+                else:
+                    try:
+                        parsed = json.loads(line)
+                        if isinstance(parsed, list):
+                            lines.extend(parsed)
+                        elif isinstance(parsed, dict):
+                            if parsed.get('code') == 429:
+                                continue
+                            lines.append(parsed)
+                        else:
+                            lines.append({'stream_name': 'stdout', 'time': 0, 'data': line})
+                    except:
+                        lines.append({'stream_name': 'stdout', 'time': 0, 'data': line})
+        except Exception:
+            pass
+        if lines:
+            print('JSON_START' + json.dumps(lines) + 'JSON_END')
+except Exception:
+    pass
+"#;
+        cmd.args(["-c", py_script, &kernel]);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let out = cmd.output().ok()?;
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if let (Some(s), Some(e)) = (stdout.find("FULL_START"), stdout.rfind("FULL_END")) {
+                if e > s + 10 {
+                    return Some(stdout[s + 10..e].to_string());
+                }
+            }
+            if let (Some(s), Some(e)) = (stdout.find("RAW_START"), stdout.rfind("RAW_END")) {
+                if e > s + 9 {
+                    return Some(stdout[s + 9..e].to_string());
+                }
+            }
+            if let (Some(s), Some(e)) = (stdout.find("JSON_START"), stdout.rfind("JSON_END")) {
+                if e > s + 10 {
+                    return Some(stdout[s + 10..e].to_string());
+                }
+            }
+        }
+        None
+    })();
+
+    if let Some(logs) = py_logs {
+        if !logs.trim().is_empty() {
+            return Ok(logs);
+        }
+    }
+
+    // 2. Fallback to CLI `kaggle kernels logs <kernel>`
     let out = run_command(
         kaggle_command_for_account(&app, &account_id)?,
         &["kernels", "logs", &kernel],
     )?;
     if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        if stdout.contains("429") && stdout.contains("Too many requests") {
+            std::thread::sleep(std::time::Duration::from_millis(2000));
+            if let Ok(retry_out) = run_command(
+                kaggle_command_for_account(&app, &account_id)?,
+                &["kernels", "logs", &kernel],
+            ) {
+                if retry_out.status.success() {
+                    let retry_stdout = String::from_utf8_lossy(&retry_out.stdout).to_string();
+                    if !retry_stdout.contains("429") {
+                        return Ok(retry_stdout);
+                    }
+                }
+            }
+            return Err("Kaggle API tạm thời đạt giới hạn yêu cầu (429 Too many requests). Vui lòng đợi vài giây rồi thử lại.".to_string());
+        }
+        Ok(stdout)
     } else {
         let stderr = String::from_utf8_lossy(&out.stderr).to_string();
         Err(format!("kaggle kernels logs failed: {}", stderr.trim()))
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadLogResult {
+    pub path: String,
+    pub lines: usize,
+    pub bytes: usize,
+}
+
+#[tauri::command]
+pub async fn kaggle_download_full_log(
+    app: AppHandle,
+    account_id: String,
+    kernel: String,
+    destination_path: String,
+) -> Result<DownloadLogResult, String> {
+    info!(
+        "Downloading full Kaggle log: {} ({}) -> {}",
+        kernel, account_id, destination_path
+    );
+    let mut cmd = python_command_for_account(&app, &account_id)?;
+    let py_script = r#"
+import sys, json, os, socket, time
+socket.setdefaulttimeout(30.0)
+
+try:
+    kernel_ref = sys.argv[1]
+    dest_path = sys.argv[2]
+
+    from kaggle.api.kaggle_api_extended import KaggleApi
+    from kagglesdk.kernels.types.kernels_api_service import ApiListKernelSessionOutputRequest
+    api = KaggleApi()
+    api.authenticate()
+    owner, slug, ver = api.parse_kernel_string(kernel_ref)
+
+    # 1. Fetch full persisted log first (handles versions + latest)
+    raw_log = ""
+    with api.build_kaggle_client() as client:
+        req = ApiListKernelSessionOutputRequest()
+        req.user_name = owner
+        req.kernel_slug = slug
+        if ver is not None:
+            v_clean = str(ver).lstrip('v')
+            req.version_label = 'v' + v_clean
+        for attempt in range(3):
+            try:
+                res = client.kernels.kernels_api_client.list_kernel_session_output(req)
+                if res.log and res.log.strip() and res.log.strip() != '[]':
+                    raw_log = res.log
+                    break
+            except Exception as e:
+                if '429' in str(e) and attempt < 2:
+                    import time
+                    time.sleep(1.2)
+                    continue
+                break
+
+    # 2. If empty (still running), try stream lines only when ver is None
+    if not raw_log and ver is None:
+        try:
+            lines = []
+            for ev in api.kernels_logs_stream(kernel_ref):
+                d = ev.get('data')
+                if d:
+                    lines.append(d)
+            if lines:
+                raw_log = "".join(lines)
+        except Exception:
+            pass
+
+    if not raw_log or raw_log.strip() == "[]":
+        print("ERROR: Không có dữ liệu log cho phiên bản này trên Kaggle", file=sys.stderr)
+        sys.exit(1)
+
+    # 3. Format as clean text if it is JSON events
+    clean_text = raw_log
+    try:
+        events = json.loads(raw_log)
+        if isinstance(events, list):
+            clean_lines = []
+            for ev in events:
+                if isinstance(ev, dict):
+                    clean_lines.append(str(ev.get('data') or ''))
+                elif isinstance(ev, str):
+                    clean_lines.append(ev)
+            clean_text = "".join(clean_lines)
+    except Exception:
+        pass
+
+    parent = os.path.dirname(dest_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    with open(dest_path, "w", encoding="utf-8") as f:
+        f.write(clean_text)
+
+    line_count = clean_text.count("\n")
+    byte_count = len(clean_text.encode("utf-8"))
+    out_obj = {
+        "path": dest_path,
+        "lines": line_count,
+        "bytes": byte_count
+    }
+    print("JSON_START" + json.dumps(out_obj) + "JSON_END")
+except Exception as e:
+    print(f"ERROR: {e}", file=sys.stderr)
+    sys.exit(1)
+"#;
+    cmd.args(["-c", py_script, &kernel, &destination_path]);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to run Python script: {}", e))?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("Download full log failed: {}", stderr.trim()));
+    }
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let s = stdout
+        .find("JSON_START")
+        .ok_or_else(|| "No JSON output found".to_string())?;
+    let e = stdout
+        .rfind("JSON_END")
+        .ok_or_else(|| "No JSON end found".to_string())?;
+    if e <= s + 10 {
+        return Err("Invalid JSON output".to_string());
+    }
+    let json_str = &stdout[s + 10..e];
+    serde_json::from_str::<DownloadLogResult>(json_str)
+        .map_err(|e| format!("Failed to parse download result: {}", e))
 }
 
 #[tauri::command]
@@ -1208,40 +2104,126 @@ pub async fn kaggle_kernel_output_files(
 ) -> Result<Vec<KaggleKernelOutputFile>, String> {
     info!("Kaggle kernel output files: {} ({})", kernel, account_id);
 
-    let out = run_command(
-        kaggle_command_for_account(&app, &account_id)?,
-        &["kernels", "files", &kernel, "--format", "json"],
-    )?;
-    if out.status.success() {
-        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-        if stdout.contains("No files found") {
-            return Ok(Vec::new());
+    // 1. Try to fetch session output files with full relative directory structure via Kaggle SDK in Python
+    let session_files = (|| -> Option<Vec<KaggleKernelOutputFile>> {
+        let mut cmd = python_command_for_account(&app, &account_id).ok()?;
+        let py_script = r#"
+import sys, json
+try:
+    from kaggle.api.kaggle_api_extended import KaggleApi
+    from kagglesdk.kernels.types.kernels_api_service import ApiListKernelSessionOutputRequest
+    api = KaggleApi()
+    api.authenticate()
+    u, k, ver = api.parse_kernel_string(sys.argv[1])
+    with api.build_kaggle_client() as client:
+        req = ApiListKernelSessionOutputRequest()
+        req.user_name = u
+        req.kernel_slug = k
+        if ver is not None:
+            v_clean = str(ver).lstrip('v')
+            req.version_label = 'v' + v_clean
+        api._set_paging(req, 500, None)
+        for attempt in range(3):
+            try:
+                res = client.kernels.kernels_api_client.list_kernel_session_output(req)
+                items = [{'name': f.file_name, 'size': '', 'creation_date': ''} for f in (res.files or []) if f.file_name]
+                if items:
+                    print('JSON_START' + json.dumps(items) + 'JSON_END')
+                else:
+                    print('JSON_START[]JSON_END')
+                sys.exit(0)
+            except Exception as e:
+                if '429' in str(e) and attempt < 2:
+                    import time
+                    time.sleep(1.2)
+                    continue
+                break
+except Exception:
+    pass
+"#;
+        cmd.args(["-c", py_script, &kernel]);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let out = cmd.output().ok()?;
+        if !out.status.success() {
+            return None;
         }
-        if let (Some(s), Some(e)) = (stdout.find('['), stdout.rfind(']')) {
-            if e > s {
-                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&stdout[s..=e]) {
-                    if let Some(arr) = parsed.as_array() {
-                        return Ok(arr
-                            .iter()
-                            .map(|item| KaggleKernelOutputFile {
-                                name: json_str(item, &["name"]),
-                                size: json_str(item, &["size"]),
-                                creation_date: json_str(item, &["creationDate", "creation_date"]),
-                            })
-                            .filter(|f| !f.name.is_empty())
-                            .collect());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let s = stdout.find("JSON_START")?;
+        let e = stdout.rfind("JSON_END")?;
+        if e <= s + 10 {
+            return None;
+        }
+        let json_str = &stdout[s + 10..e];
+        let items: Vec<KaggleKernelOutputFile> = serde_json::from_str(json_str).ok()?;
+        if items.is_empty() {
+            None
+        } else {
+            Some(items)
+        }
+    })();
+
+    // 2. Fetch CLI `kernels files` output to obtain file sizes/dates (or as fallback if session output is empty)
+    let cli_files = (|| -> Option<Vec<KaggleKernelOutputFile>> {
+        let out = run_command(
+            kaggle_command_for_account(&app, &account_id).ok()?,
+            &["kernels", "files", &kernel, "--format", "json"],
+        ).ok()?;
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+            if stdout.contains("No files found") {
+                return Some(Vec::new());
+            }
+            if let (Some(s), Some(e)) = (stdout.find('['), stdout.rfind(']')) {
+                if e > s {
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&stdout[s..=e]) {
+                        if let Some(arr) = parsed.as_array() {
+                            return Some(arr
+                                .iter()
+                                .map(|item| KaggleKernelOutputFile {
+                                    name: json_str(item, &["name"]),
+                                    size: json_str(item, &["size"]),
+                                    creation_date: json_str(item, &["creationDate", "creation_date"]),
+                                })
+                                .filter(|f| !f.name.is_empty())
+                                .collect());
+                        }
                     }
                 }
             }
         }
-    }
-    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-    let unknown_format = stderr.contains("unrecognized") || stderr.contains("invalid choice");
-    if !unknown_format && !stderr.trim().is_empty() {
-        return Err(format!("kaggle kernels files failed: {}", stderr.trim()));
+        None
+    })();
+
+    // If session files exist with full directory hierarchy, merge size/dates from cli_files by matching basename:
+    if let Some(mut sfiles) = session_files {
+        if let Some(cfiles) = cli_files {
+            use std::collections::HashMap;
+            let mut size_map: HashMap<String, (String, String)> = HashMap::new();
+            for cf in cfiles {
+                let base = Path::new(&cf.name).file_name().and_then(|f| f.to_str()).unwrap_or(&cf.name).to_string();
+                size_map.insert(base, (cf.size, cf.creation_date));
+            }
+            for sf in &mut sfiles {
+                let base = Path::new(&sf.name).file_name().and_then(|f| f.to_str()).unwrap_or(&sf.name).to_string();
+                if let Some((sz, cd)) = size_map.get(&base) {
+                    if sf.size.is_empty() {
+                        sf.size = sz.clone();
+                    }
+                    if sf.creation_date.is_empty() {
+                        sf.creation_date = cd.clone();
+                    }
+                }
+            }
+        }
+        return Ok(sfiles);
     }
 
-    // Fallback: CSV (name,size,creationDate)
+    // Fallback: If session files were not available, return cli_files
+    if let Some(cfiles) = cli_files {
+        return Ok(cfiles);
+    }
+
+    // Final fallback: CSV (name,size,creationDate)
     let out2 = run_command(
         kaggle_command_for_account(&app, &account_id)?,
         &["kernels", "files", &kernel, "-v"],
@@ -1360,6 +2342,98 @@ pub async fn kaggle_kernel_output_download(
     }
     fs::create_dir_all(&path).map_err(|e| format!("Failed to create target dir: {}", e))?;
 
+    // Try Python SDK download first (handles past versions seamlessly via direct URLs)
+    let py_download = (|| -> Option<String> {
+        let mut cmd = python_command_for_account(&app, &account_id).ok()?;
+        let py_script = r#"
+import sys, os, requests, re, json
+from kaggle.api.kaggle_api_extended import KaggleApi
+from kagglesdk.kernels.types.kernels_api_service import ApiListKernelSessionOutputRequest
+from concurrent.futures import ThreadPoolExecutor
+
+try:
+    kernel_ref = sys.argv[1]
+    target_dir = sys.argv[2]
+    file_pattern = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3].strip() else None
+
+    api = KaggleApi()
+    api.authenticate()
+    u, k, ver = api.parse_kernel_string(kernel_ref)
+
+    with api.build_kaggle_client() as client:
+        req = ApiListKernelSessionOutputRequest()
+        req.user_name = u
+        req.kernel_slug = k
+        if ver is not None:
+            v_clean = str(ver).lstrip('v')
+            req.version_label = 'v' + v_clean
+        api._set_paging(req, 500, None)
+        res = client.kernels.kernels_api_client.list_kernel_session_output(req)
+
+    pattern = re.compile(file_pattern) if file_pattern else None
+
+    downloaded = []
+    def download_file(item):
+        if not item.file_name or not item.url:
+            return
+        if pattern and not pattern.search(item.file_name):
+            return
+        dest = os.path.join(target_dir, item.file_name)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        r = requests.get(item.url, stream=True, timeout=(10, 60))
+        if r.status_code == 200:
+            with open(dest, 'wb') as f:
+                for chunk in r.iter_content(chunk_size=65536):
+                    f.write(chunk)
+            downloaded.append(dest)
+
+    files = res.files or []
+    if files:
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            list(ex.map(download_file, files))
+
+    if not file_pattern and res.log and res.log.strip() and res.log.strip() != '[]':
+        log_name = f"{k}_v{ver}.log" if ver else f"{k}.log"
+        dest_log = os.path.join(target_dir, log_name)
+        try:
+            events = json.loads(res.log)
+            if isinstance(events, list):
+                clean_text = "".join(ev.get("data", "") for ev in events if isinstance(ev, dict))
+            else:
+                clean_text = res.log
+        except Exception:
+            clean_text = res.log
+        with open(dest_log, 'w', encoding='utf-8') as f:
+            f.write(clean_text)
+        downloaded.append(dest_log)
+
+    print(f"Downloaded {len(downloaded)} files to {target_dir}")
+except Exception as e:
+    print(f"ERROR: {e}", file=sys.stderr)
+    sys.exit(1)
+"#;
+        let mut py_args = vec!["-c", py_script, &kernel, &path];
+        let file_arg = file.as_deref().unwrap_or("");
+        if !file_arg.is_empty() {
+            py_args.push(file_arg);
+        }
+        cmd.args(py_args);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let out = cmd.output().ok()?;
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !stdout.is_empty() {
+                return Some(stdout);
+            }
+        }
+        None
+    })();
+
+    if let Some(msg) = py_download {
+        return Ok(msg);
+    }
+
+    // Fallback: CLI
     let mut args: Vec<&str> = vec!["kernels", "output", &kernel, "-p", path.as_str(), "-o"];
     let file_pattern;
     if let Some(f) = &file {
@@ -2618,4 +3692,338 @@ pub async fn kaggle_run_project(
     })
     .await
     .map_err(|e| format!("AloRun task failed: {}", e))?
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountCommandResult {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: i32,
+    pub success: bool,
+    pub kernel_ref: Option<String>,
+}
+
+fn parse_kernel_ref_from_output(
+    stdout: &str,
+    stderr: &str,
+    expected_username: Option<&str>,
+) -> Option<String> {
+    // 1. Collect all kaggle.com/code/<user>/<slug> URLs; prefer one matching expected_username,
+    // otherwise fall back to the first match (usually Kaggle CLI's real push URL before script banners).
+    let mut url_matches: Vec<String> = Vec::new();
+    for text in [stdout, stderr] {
+        let mut search_from = 0usize;
+        while let Some(rel_pos) = text[search_from..].find("kaggle.com/code/") {
+            let pos = search_from + rel_pos;
+            let after = &text[pos + 16..];
+            let end = after
+                .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ')' || c == '>')
+                .unwrap_or(after.len());
+            let candidate = after[..end].trim_matches('/');
+            if candidate.contains('/') {
+                url_matches.push(candidate.to_string());
+            }
+            search_from = pos + 16;
+        }
+    }
+    if !url_matches.is_empty() {
+        if let Some(expected) = expected_username.filter(|u| !u.is_empty()) {
+            let prefix = format!("{}/", expected.to_lowercase());
+            if let Some(exact) = url_matches
+                .iter()
+                .rev()
+                .find(|c| c.to_lowercase().starts_with(&prefix))
+            {
+                return Some(exact.clone());
+            }
+        }
+        return url_matches.first().cloned();
+    }
+    // 2. Last line starting with "Kernel ID:" (e.g. from kaggle_push.py, including 409 retry updates)
+    let mut kernel_id_match: Option<String> = None;
+    for line in stdout.lines().chain(stderr.lines()) {
+        let t = line.trim();
+        if t.to_lowercase().starts_with("kernel id:") {
+            let part = t[10..].trim();
+            if let Some(first_word) = part.split_whitespace().next() {
+                if first_word.contains('/') {
+                    kernel_id_match = Some(first_word.to_string());
+                }
+            }
+        }
+    }
+    if kernel_id_match.is_some() {
+        return kernel_id_match;
+    }
+    // 3. Search for "id": "<user>/<slug>" (e.g. metadata dumps)
+    for line in stdout.lines().chain(stderr.lines()) {
+        if line.contains("\"id\":") {
+            let parts: Vec<&str> = line.split('"').collect();
+            if parts.len() >= 4 && parts[3].contains('/') {
+                return Some(parts[3].to_string());
+            }
+        }
+    }
+    None
+}
+
+#[tauri::command]
+pub async fn kaggle_run_account_command(
+    app: AppHandle,
+    account_id: String,
+    working_dir: String,
+    command: String,
+) -> Result<AccountCommandResult, String> {
+    info!(
+        "kaggle_run_account_command: account={}, dir={}, cmd={}",
+        account_id, working_dir, command
+    );
+
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let work_path = PathBuf::from(working_dir.trim());
+        if !work_path.is_dir() {
+            return Err(format!("Working directory does not exist: {}", working_dir));
+        }
+
+        #[cfg(target_os = "windows")]
+        let mut cmd = crate::utils::create_command("cmd.exe");
+        #[cfg(target_os = "windows")]
+        cmd.args(["/C", &command]);
+
+        #[cfg(not(target_os = "windows"))]
+        let mut cmd = crate::utils::create_command("sh");
+        #[cfg(not(target_os = "windows"))]
+        cmd.args(["-c", &command]);
+
+        cmd.current_dir(&work_path);
+        cmd.env("PYTHONIOENCODING", "utf-8");
+
+        if let Some(meta) = try_read_account_meta_for(&handle, &account_id) {
+            let dir = account_dir(&handle, &account_id)?;
+            if !meta.username.is_empty() {
+                cmd.env("KAGGLE_USERNAME", &meta.username);
+            }
+            match meta.auth_method.as_str() {
+                "legacy_key" => {
+                    cmd.env("KAGGLE_CONFIG_DIR", &dir);
+                    cmd.env_remove("KAGGLE_API_TOKEN");
+                }
+                "api_token" => {
+                    let token_path = dir.join("token");
+                    if let Ok(token) = fs::read_to_string(&token_path) {
+                        cmd.env("KAGGLE_API_TOKEN", token.trim());
+                    }
+                    cmd.env_remove("KAGGLE_KEY");
+                }
+                _ => {}
+            }
+        }
+
+        let out = cmd
+            .output()
+            .map_err(|e| format!("Failed to execute command: {}", e))?;
+
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        let exit_code = out.status.code().unwrap_or(-1);
+        let mut success = out.status.success();
+
+        let out_lower = stdout.to_lowercase();
+        let err_lower = stderr.to_lowercase();
+        let has_error = out_lower.contains("[error]")
+            || out_lower.contains("thất bại")
+            || out_lower.contains("maximum batch gpu session count")
+            || out_lower.contains("kernel push error")
+            || out_lower.contains("push failed")
+            || out_lower.contains("kaggle rejected")
+            || out_lower.contains("client error:")
+            || out_lower.contains("server error:")
+            || err_lower.contains("kernel push error")
+            || err_lower.contains("push failed")
+            || err_lower.contains("client error:")
+            || err_lower.contains("server error:")
+            || err_lower.contains("error:")
+            || exit_code != 0;
+
+        if has_error {
+            success = false;
+        }
+
+        let expected_username = try_read_account_meta_for(&handle, &account_id)
+            .map(|m| m.username)
+            .filter(|u| !u.is_empty());
+
+        let mut kernel_ref =
+            parse_kernel_ref_from_output(&stdout, &stderr, expected_username.as_deref());
+
+        // Fallback: check build_kaggle_kernel/kernel-metadata.json or kernel-metadata.json
+        if kernel_ref.is_none() {
+            let candidate_metas = [
+                work_path.join("build_kaggle_kernel").join("kernel-metadata.json"),
+                work_path.join("kernel-metadata.json"),
+            ];
+            for meta_path in candidate_metas {
+                if meta_path.is_file() {
+                    if let Ok(raw) = fs::read_to_string(&meta_path) {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                            if let Some(id_str) = val.get("id").and_then(|v| v.as_str()) {
+                                if id_str.contains('/') {
+                                    kernel_ref = Some(id_str.to_string());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Ensure kernel_ref owner matches the assigned account's Kaggle username
+        // (some launcher scripts print active.json's username even when pushing with KAGGLE_API_TOKEN)
+        if let (Some(expected), Some(kref)) = (expected_username.as_deref(), kernel_ref.as_ref()) {
+            if let Some((_, slug)) = kref.split_once('/') {
+                if !slug.is_empty() {
+                    kernel_ref = Some(format!("{}/{}", expected, slug));
+                }
+            }
+        }
+
+        Ok(AccountCommandResult {
+            stdout,
+            stderr,
+            exit_code,
+            success,
+            kernel_ref,
+        })
+    })
+    .await
+    .map_err(|e| format!("Task execution failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn kaggle_stop_kernel(
+    app: AppHandle,
+    account_id: String,
+    kernel: String,
+) -> Result<bool, String> {
+    info!(
+        "Stopping/deleting kernel to release GPU: {} for account: {}",
+        kernel, account_id
+    );
+
+    let known_username = try_read_account_meta_for(&app, &account_id)
+        .map(|m| m.username)
+        .unwrap_or_default();
+
+    tokio::task::spawn_blocking(move || {
+        let mut cmd = python_command_for_account(&app, &account_id)?;
+        let py_script = r#"
+import sys
+
+try:
+    kernel_input = sys.argv[1].strip()
+    known_uname = sys.argv[2].strip() if len(sys.argv) > 2 else ''
+    from kaggle.api.kaggle_api_extended import KaggleApi
+    from kagglesdk.kernels.types.kernels_api_service import (
+        ApiDeleteKernelRequest,
+        ApiGetKernelSessionStatusRequest,
+    )
+
+    api = KaggleApi()
+    api.authenticate()
+
+    cfg = getattr(api, 'config_values', {}) or {}
+    actual_username = known_uname or cfg.get('username', '')
+
+    owner = actual_username
+    slug = kernel_input
+    if '/' in kernel_input:
+        parts = kernel_input.split('/')
+        owner = parts[0]
+        slug = parts[1]
+        if actual_username:
+            owner = actual_username
+
+    target_slug = slug
+
+    # Look up actual user kernels to resolve human titles or slight slug differences
+    try:
+        user_kernels = api.kernels_list(mine=True, sort_by='dateRun', page_size=100)
+        for k in (user_kernels or []):
+            k_ref = getattr(k, 'ref', '') or ''
+            k_title = getattr(k, 'title', '') or ''
+            k_slug = k_ref.split('/')[1] if '/' in k_ref else ''
+
+            if (k_ref.lower() == kernel_input.lower() or
+                (k_slug and k_slug.lower() == slug.lower()) or
+                (k_slug and k_slug.lower() == kernel_input.lower()) or
+                (k_title and k_title.lower() == kernel_input.lower()) or
+                (k_title and k_title.lower() == slug.lower())):
+                target_slug = k_slug
+                if '/' in k_ref:
+                    owner = k_ref.split('/')[0]
+                break
+    except Exception:
+        pass
+
+    target_owner = owner or actual_username
+
+    with api.build_kaggle_client() as kaggle:
+        # 1. Check current session status first: if already finished/stopped, GPU is already free
+        try:
+            sreq = ApiGetKernelSessionStatusRequest()
+            sreq.user_name = target_owner
+            sreq.kernel_slug = target_slug
+            sres = kaggle.kernels.kernels_api_client.get_kernel_session_status(sreq)
+            st = str(sres.status).replace('KernelWorkerStatus.', '').lower()
+            if st and st not in ('running', 'queued', 'starting', 'preparing', 'none', 'unknown'):
+                print("ALREADY_STOPPED:" + st)
+                sys.exit(0)
+        except Exception:
+            pass
+
+        req = ApiDeleteKernelRequest()
+        req.user_name = target_owner
+        req.kernel_slug = target_slug
+        try:
+            kaggle.kernels.kernels_api_client.delete_kernel(req)
+        except Exception as del_err:
+            err_str = str(del_err)
+            # If already deleted or not found, it is already stopped
+            if '404' in err_str or 'not found' in err_str.lower():
+                print("DELETED_SUCCESS")
+                sys.exit(0)
+            if '403' in err_str or 'forbidden' in err_str.lower():
+                print(
+                    f"ERROR:Kaggle từ chối quyền dừng/xóa kernel (403 Forbidden) với API Token (KGAT_). "
+                    f"Vui lòng vào trực tiếp https://www.kaggle.com/code/{target_owner}/{target_slug} để bấm Cancel Run (hoặc dùng Legacy API Key).",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            raise del_err
+        print("DELETED_SUCCESS")
+        sys.exit(0)
+except Exception as e:
+    print("ERROR:" + str(e), file=sys.stderr)
+    sys.exit(1)
+"#;
+        cmd.args(["-c", py_script, &kernel, &known_username]);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        let out = cmd
+            .output()
+            .map_err(|e| format!("Failed to execute stop kernel command: {}", e))?;
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+
+        if stdout.contains("DELETED_SUCCESS") || out.status.success() {
+            Ok(true)
+        } else {
+            Err(format!("Lỗi khi dừng kernel: {}", stderr.trim()))
+        }
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
 }
